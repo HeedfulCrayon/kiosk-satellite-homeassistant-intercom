@@ -31,13 +31,43 @@ const { JSDOM } = require('jsdom');
   w.document.body.appendChild(card); card.hass=hass;
   await new Promise(r=>setTimeout(r,0));
   assert.equal(subscription.entry_id, 'phone-entry');
-  onEvent({type:'state',state:'ringing',caller:'Kitchen'});
+  const normalMicrophone = w.navigator.mediaDevices.getUserMedia;
+  const normalResume = FakeAudioContext.prototype.resume;
+  for (const stage of ['permission', 'resume']) {
+    let reached, release, stops = 0;
+    const waiting = new Promise(resolve => { reached = resolve; });
+    const delay = new Promise(resolve => { release = resolve; });
+    w.navigator.mediaDevices.getUserMedia = async () => {
+      if (stage === 'permission') { reached(); await delay; }
+      return {getTracks: () => [{stop: () => { stops++; }}]};
+    };
+    FakeAudioContext.prototype.resume = async () => {
+      if (stage === 'resume') { reached(); await delay; }
+    };
+    onEvent({type:'state',state:'ringing',caller:'Kitchen',call_id:'first'});
+    const answering = card._answer();
+    await waiting;
+    onEvent({type:'state',state:'idle'});
+    onEvent({type:'state',state:'ringing',caller:'Bedroom',call_id:'second'});
+    release();
+    await answering;
+    assert.equal(messages.length, 0, 'a replacement call must wait for its own Answer');
+    assert.equal(stops, 1, 'release the microphone acquired for the first call');
+    assert.equal(stoppedContext, stage === 'resume', 'close any audio context created for the first call');
+    assert.equal(card._audio, null);
+    assert.match(card.shadowRoot.textContent, /Bedroom is calling/);
+  }
+  w.navigator.mediaDevices.getUserMedia = normalMicrophone;
+  FakeAudioContext.prototype.resume = normalResume;
+  stoppedContext = false;
+  onEvent({type:'state',state:'ringing',caller:'Kitchen',call_id:'call1'});
   assert.match(card.shadowRoot.textContent,/Kitchen is calling/);
   assert.equal(card.shadowRoot.querySelector('.call-hero h2').textContent, 'Kitchen');
   assert.deepEqual([...card.shadowRoot.querySelectorAll('.buttons button')].map(b=>b.textContent), ['Answer','Decline']);
   await card._answer();
   assert.equal(messages[0].action,'answer');
   assert.equal(messages[0].entry_id,'phone-entry');
+  assert.equal(messages[0].call_id,'call1');
   onEvent({type:'state',state:'in_call',caller:'Kitchen',call_id:'call1'});
   const audioEvent = {inputBuffer:{getChannelData:()=>new Float32Array(4096).fill(.5)}};
   captured.onaudioprocess(audioEvent);
@@ -92,7 +122,15 @@ const { JSDOM } = require('jsdom');
   assert(messages.some(x=>x.type==='kiosk_phone_intercom/call' && x.kiosk_id==='kitchen'));
   onEvent({type:'state',state:'calling',caller:'Kitchen',call_id:'outgoing'});
   assert.match(card.shadowRoot.textContent,/Calling Kitchen/);
-  assert([...card.shadowRoot.querySelectorAll('button')].some(b=>b.textContent==='Cancel'));
+  onEvent({type:'state',state:'calling',caller:'Kitchen',call_id:'outgoing',invite_status:'ringing'});
+  assert.match(card.shadowRoot.querySelector('.status').textContent, /Kitchen is ringing.*Action button/);
+  onEvent({type:'state',state:'calling',caller:'Kitchen',call_id:'outgoing',invite_status:'auto'});
+  assert.match(card.shadowRoot.querySelector('.status').textContent, /Kitchen will answer automatically/);
+  assert.doesNotMatch(card.shadowRoot.querySelector('.status').textContent, /Action button/);
+  const cancel = [...card.shadowRoot.querySelectorAll('button')].find(b=>b.textContent==='Cancel');
+  await cancel.onclick();
+  assert.equal(messages.at(-1).action, 'hangup');
+  assert.equal(messages.at(-1).call_id, 'outgoing');
   onEvent({type:'state',state:'idle',caller:'',reason:'Call declined'});
   assert.match(card.shadowRoot.textContent,/Call declined/);
   dom.window.close();

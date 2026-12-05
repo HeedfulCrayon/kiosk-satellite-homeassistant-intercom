@@ -1,4 +1,4 @@
-"""Per-phone notification settings and call cleanup."""
+"""Per-phone settings for incoming calls."""
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -7,7 +7,7 @@ from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.kiosk_phone_intercom.notification_settings import notification_data
 from custom_components.kiosk_phone_intercom.text import NotificationText
-from custom_components.kiosk_phone_intercom.switch import PersistentNotificationSwitch
+from custom_components.kiosk_phone_intercom.switch import DoNotDisturbSwitch, PersistentNotificationSwitch
 
 
 def entry(identifier):
@@ -54,3 +54,17 @@ async def test_invalid_vibration_does_not_replace_saved_value():
     with pytest.raises(HomeAssistantError):
         await vibration.async_set_value('0, -500')
     assert vibration.native_value == '0, 500'
+
+
+async def test_do_not_disturb_is_persisted_per_phone():
+    first, second = entry('first'), entry('second')
+    first.options = {'notification_channel': 'Intercom'}
+    switch = DoNotDisturbSwitch(first)
+    attach(switch)
+    assert switch.is_on is False
+    await switch.async_turn_on()
+    assert first.options == {'notification_channel': 'Intercom', 'do_not_disturb': True}
+    assert DoNotDisturbSwitch(first).is_on is True
+    assert DoNotDisturbSwitch(second).is_on is False
+    await switch.async_turn_off()
+    assert switch.is_on is False

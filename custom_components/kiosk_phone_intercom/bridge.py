@@ -14,8 +14,21 @@ from .auth import TokenVerifier, fingerprint, issue
 
 _LOGGER = logging.getLogger(__name__)
 MAX_PCM = 8192
+MAX_KIOSK_JSON = 16384
 LAN_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in
                      ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '169.254.0.0/16'))
+
+
+async def read_kiosk_json(response):
+    """Read a complete kiosk response within the signaling payload limit."""
+    if response.content_length is not None and response.content_length > MAX_KIOSK_JSON:
+        raise ValueError('Kiosk response too large')
+    body = bytearray()
+    while chunk := await response.content.read(MAX_KIOSK_JSON + 1 - len(body)):
+        body.extend(chunk)
+        if len(body) > MAX_KIOSK_JSON:
+            raise ValueError('Kiosk response too large')
+    return json.loads(body)
 
 
 class AudioBudget:
@@ -53,10 +66,12 @@ class Call:
     send_lock: object = field(default_factory=asyncio.Lock)
     send_waiters: int = 0
     outgoing: bool = False
+    invite_status: str | None = None
 
 
 class Bridge:
-    def __init__(self, key, local_ip, port, virtual_id, display_name, publish, notify, management_url=None, call_ended=None, tls=False, ssl_context=None):
+    def __init__(self, key, local_ip, port, virtual_id, display_name, publish, notify, management_url=None,
+                 call_ended=None, tls=False, ssl_context=None, do_not_disturb=None):
         self.key = key
         self.tls = tls
         self.ssl_context = ssl_context
@@ -68,6 +83,7 @@ class Bridge:
         self.publish = publish
         self.notify = notify
         self.call_ended = call_ended
+        self.do_not_disturb = do_not_disturb or (lambda: False)
         self.management_url = management_url
         self.verifier = TokenVerifier(key)
         self.call = None
@@ -79,8 +95,11 @@ class Bridge:
 
     def snapshot(self):
         c = self.call
-        return {"state": c.state if c else "idle", "caller": c.name if c else "", "call_id": c.call_id if c else "",
-                "reason": self.last_reason if not c else "", "kiosks": self.discovery.snapshot() if self.discovery else []}
+        state = {"state": c.state if c else "idle", "caller": c.name if c else "", "call_id": c.call_id if c else "",
+                 "reason": self.last_reason if not c else "", "kiosks": self.discovery.snapshot() if self.discovery else []}
+        if c and c.state == "calling" and c.invite_status:
+            state["invite_status"] = c.invite_status
+        return state
 
     def _publish_state(self):
         self.publish({"type": "state", **self.snapshot()}, None)
@@ -158,7 +177,7 @@ class Bridge:
             raise web.HTTPForbidden()
         return web.json_response({'id': self.virtual_id, 'name': self.display_name, 'version': 'bridge-0.5',
                                   'enabled': True, 'endpoint': {'port': self.intercom_port, 'tls': self.tls},
-                                  'key': fingerprint(self.key), 'dnd': False, 'video': False})
+                                  'key': fingerprint(self.key), 'dnd': self.do_not_disturb(), 'video': False})
 
     async def incoming(self, request):
         if self.tls and not request.secure:
@@ -184,6 +203,8 @@ class Bridge:
         if not self.verifier.verify(self._bearer(request), call_id, sender):
             raise web.HTTPForbidden()
         async with self.lock:
+            if self.do_not_disturb():
+                return web.json_response({'status': 'dnd'})
             if self.call:
                 return web.json_response({'status': 'busy'})
             self.last_reason = ''
@@ -212,6 +233,10 @@ class Bridge:
         try:
             await asyncio.sleep(seconds)
             if self.call is c:
+                if c.state == 'calling':
+                    self.last_reason = 'No answer'
+                elif c.state == 'connecting':
+                    self.last_reason = 'Unable to connect audio'
                 await self.end(notify_peer=True, action=action, expected=c)
         except asyncio.CancelledError:
             pass
@@ -257,7 +282,7 @@ class Bridge:
             _LOGGER.warning('Kiosk signal failed: %s', type(err).__name__)
             return False
 
-    async def place_call(self, owner, kiosk_id):
+    async def place_call(self, owner, kiosk_id, *, still_subscribed=None):
         if not self.discovery:
             raise ValueError('Kiosk discovery is unavailable')
         peer = self.discovery.peers.get(kiosk_id)
@@ -267,6 +292,8 @@ class Bridge:
         if self.discovery.peers.get(kiosk_id) is not peer or peer.status != 'ready':
             raise ValueError(f'Kiosk is not ready: {peer.status}')
         async with self.lock:
+            if still_subscribed is not None and not still_subscribed():
+                raise ValueError('The intercom card was closed before the call started')
             if self.call:
                 raise ValueError('Another call is already active')
             self.last_reason = ''
@@ -287,10 +314,7 @@ class Bridge:
                 json=payload, headers={'Authorization': 'Bearer ' + signed}, allow_redirects=False, ssl=False if self.tls else True) as response:
                 if response.status != 200:
                     raise ValueError('Kiosk refused the call')
-                raw = await response.content.read(16385)
-                if len(raw) > 16384:
-                    raise ValueError('Kiosk response too large')
-                data = json.loads(raw)
+                data = await read_kiosk_json(response)
                 status = data.get('status') if isinstance(data, dict) else None
                 if status not in {'ringing', 'auto'}:
                     raise ValueError(f'Kiosk could not ring: {status or "unknown"}')
@@ -303,6 +327,9 @@ class Bridge:
             # A disconnect may have raced the invite; cancel after it was accepted.
             await self._send_signal(c, 'cancel')
             raise ValueError('Call ended before the kiosk responded')
+        if c.state == 'calling':
+            c.invite_status = status
+            self._publish_state()
 
     async def _connect_outgoing(self, c):
         token = issue(self.key, c.call_id, self.virtual_id, secrets.token_urlsafe(12))
@@ -319,9 +346,15 @@ class Bridge:
                 self.last_reason = 'Unable to connect audio'
                 await self.end(notify_peer=True, expected=c)
 
-    async def answer(self, owner):
+    def _call_for_action(self, call_id):
+        c = self.call
+        if call_id is not None and (c is None or c.call_id != call_id):
+            raise ValueError('This call has ended')
+        return c
+
+    async def answer(self, owner, call_id=None):
         async with self.lock:
-            c = self.call
+            c = self._call_for_action(call_id)
             if not c or c.state != 'ringing':
                 raise ValueError('No call is ringing')
             c.owner = owner
@@ -333,9 +366,9 @@ class Bridge:
             await self.end(notify_peer=False, expected=c)
             raise ValueError('The kiosk did not accept the answer')
 
-    async def end(self, notify_peer=True, action=None, owner=None, expected=None):
+    async def end(self, notify_peer=True, action=None, owner=None, expected=None, call_id=None):
         async with self.lock:
-            c = self.call
+            c = self._call_for_action(call_id)
             if not c or (expected is not None and c is not expected):
                 return
             if owner is not None and c.owner is not None and c.owner is not owner:
@@ -373,8 +406,9 @@ class Bridge:
         c.timer.cancel()
         c.timer = asyncio.create_task(self._expire(c, 600, 'hangup'))
         self._publish_state()
-        await ws.send_json({'type': 'talk', 'on': False})
+        connection_lost = False
         try:
+            await ws.send_json({'type': 'talk', 'on': False})
             async for msg in ws:
                 if self.call is not c:
                     break
@@ -386,10 +420,15 @@ class Bridge:
                 elif msg.type == WSMsgType.TEXT and '"end"' in msg.data:
                     break
                 elif msg.type == WSMsgType.ERROR:
+                    connection_lost = True
                     break
+        except (ClientError, OSError):
+            connection_lost = True
         finally:
             if self.call is c:
-                await self.end(notify_peer=False, expected=c)
+                if connection_lost:
+                    self.last_reason = 'Audio connection lost'
+                await self.end(notify_peer=connection_lost, expected=c)
 
     async def send_pcm(self, owner, data, segment=0):
         c = self.call

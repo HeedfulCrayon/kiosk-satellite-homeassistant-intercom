@@ -13,6 +13,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     this._nextPlay = 0; this._sourcePos = 0; this._talkEpoch = 0;
     this._metrics = {rtt: null, micDrops: 0, playbackRestarts: 0, playbackDrops: 0}; this._lastMetricUpdate = 0;
     this._mode = 'ptt'; this._talking = false; this._talkReady = false; this._talkQueue = Promise.resolve(); this._callId = '';
+    this._inviteStatus = '';
     this._onBlur = () => { if (this._mode === 'ptt') this._setTalking(false); };
     this._onVisibility = () => { if (document.hidden && this._audio) this._hangup(); };
     this._render();
@@ -44,12 +45,15 @@ class KioskPhoneIntercomCard extends HTMLElement {
     if (e.type === 'audio') { this._play(e.pcm); return; }
     if (e.type === 'state') {
       const previous = this._state, previousCaller = this._caller, previousCall = this._callId;
+      const previousInviteStatus = this._inviteStatus;
       this._state = e.state; this._caller = e.caller; this._callId = e.call_id || '';
+      this._inviteStatus = e.invite_status || '';
       this._kiosks = Array.isArray(e.kiosks) ? e.kiosks : []; this._reason = e.reason || '';
       if (e.state === 'idle' && previous !== 'idle') this._closeAudio();
       if (e.state === 'in_call' && previous !== 'in_call' && this._mode === 'handsfree') this._setTalking(true);
       // Discovery refreshes must never replace a held push-to-talk button.
-      if (e.state === 'idle' || previous !== e.state || previousCaller !== e.caller || previousCall !== this._callId) this._render();
+      if (e.state === 'idle' || previous !== e.state || previousCaller !== e.caller ||
+          previousCall !== this._callId || previousInviteStatus !== this._inviteStatus) this._render();
     }
   }
   _render() {
@@ -77,6 +81,11 @@ class KioskPhoneIntercomCard extends HTMLElement {
     card.querySelector('.error').textContent = this._error || this._reason || '';
     const box = card.querySelector('.box');
     const buttons = card.querySelector('.buttons');
+    if (this._state === 'calling' && this._inviteStatus === 'ringing') {
+      status.textContent = `${this._caller || 'Kiosk'} is ringing. Answer on the kiosk. On a supported Echo Dot, press the Action button.`;
+    } else if (this._state === 'calling' && this._inviteStatus === 'auto') {
+      status.textContent = `${this._caller || 'Kiosk'} will answer automatically after its countdown.`;
+    }
     if (this._state === 'ringing' || this._state === 'in_call') {
       card.classList.add('call-focus');
       const heading = box.querySelector('h2');
@@ -168,29 +177,35 @@ class KioskPhoneIntercomCard extends HTMLElement {
     });
   }
   async _act(action) {
+    const callId = this._callId;
     this._busy = true; this._error = ''; this._render();
-    try { await this._hass.callWS({type:'kiosk_phone_intercom/action', ...this._target(), action}); }
+    try { await this._hass.callWS({type:'kiosk_phone_intercom/action', ...this._target(), action, call_id:callId}); }
     catch(e) { this._error = e.message || String(e); }
     finally { this._busy = false; this._render(); }
   }
   async _answer() {
+    const callId = this._callId;
     this._busy = true; this._error = ''; this._render();
     try {
-      await this._prepareAudio('ringing');
-      await this._hass.callWS({type:'kiosk_phone_intercom/action', ...this._target(), action:'answer'});
+      await this._prepareAudio('ringing', callId);
+      await this._hass.callWS({type:'kiosk_phone_intercom/action', ...this._target(), action:'answer', call_id:callId});
     } catch(e) { this._error = e.message || String(e); this._closeAudio(); }
     finally { this._busy = false; this._render(); }
   }
-  async _prepareAudio(expectedState) {
+  async _prepareAudio(expectedState, callId = this._callId) {
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) throw new Error('Microphone requires a secure HTTPS connection.');
+    const generation = ++this._audioGeneration;
+    const stillCurrent = () => this.isConnected && this._state === expectedState &&
+      this._callId === callId && this._audioGeneration === generation;
     const stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}});
-    if (!this.isConnected || this._state !== expectedState) { stream.getTracks().forEach(t => t.stop()); throw new Error('Call state changed. Please try again.'); }
+    if (!stillCurrent()) { stream.getTracks().forEach(t => t.stop()); throw new Error('Call state changed. Please try again.'); }
+    this._audio = {stream};
     const ctx = new AudioContext();
-    this._audioGeneration++;
+    this._audio.ctx = ctx;
     this._inflight = 0; this._audioQueue = [];
     this._metrics = {rtt: null, micDrops: 0, playbackRestarts: 0, playbackDrops: 0}; this._lastMetricUpdate = 0;
-    this._audio = {stream, ctx};
     await ctx.resume();
+    if (!stillCurrent()) throw new Error('Call state changed. Please try again.');
     const source = ctx.createMediaStreamSource(stream);
     const processor = ctx.createScriptProcessor(4096, 1, 1);
     const silence = ctx.createGain(); silence.gain.value = 0;
@@ -295,7 +310,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     if (!a) return;
     if (a.processor) { a.processor.onaudioprocess = null; a.processor.disconnect(); }
     a.source?.disconnect(); a.silence?.disconnect(); a.stream.getTracks().forEach(t=>t.stop());
-    a.ctx.close().catch(()=>{});
+    a.ctx?.close().catch(()=>{});
   }
 }
 customElements.define('kiosk-phone-intercom-card', KioskPhoneIntercomCard);

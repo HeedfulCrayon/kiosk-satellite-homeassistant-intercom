@@ -64,6 +64,16 @@ async def test_encrypted_calls_in_both_directions(endpoints):
         assert receiver.call is None
 
 
+async def test_phone_on_do_not_disturb_can_still_call_another_phone(endpoints):
+    (quiet, other), _events = endpoints
+    quiet.do_not_disturb = lambda: True
+    with pytest.raises(ValueError, match='Kiosk is not ready: dnd'):
+        await other.place_call(object(), quiet.virtual_id)
+    await quiet.place_call(object(), other.virtual_id)
+    assert other.call.state == 'ringing'
+    await quiet.end()
+
+
 async def test_encrypted_listener_rejects_plaintext_and_mismatch(endpoints):
     (bridge, _), _events = endpoints
     async with ClientSession() as client:

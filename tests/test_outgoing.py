@@ -2,10 +2,13 @@
 import asyncio
 import base64
 import secrets
+from types import SimpleNamespace
+from unittest.mock import Mock
 import pytest
 from aiohttp import ClientSession, web, WSMsgType
+from custom_components.kiosk_phone_intercom import ws_call, ws_subscribe
 from custom_components.kiosk_phone_intercom.auth import TokenVerifier, fingerprint, issue
-from custom_components.kiosk_phone_intercom.bridge import Bridge
+from custom_components.kiosk_phone_intercom.bridge import Bridge, MAX_KIOSK_JSON
 from custom_components.kiosk_phone_intercom.discovery import KioskDiscovery, Peer
 
 KEY = 'not-a-real-key'
@@ -23,6 +26,9 @@ async def outgoing_env(monkeypatch):
     peer = {'port':0, 'ws':None, 'invite':None}
 
     async def identity(request):
+        if 'probe_started' in state:
+            state['probe_started'].set()
+            await state['probe_gate'].wait()
         return web.json_response({'id':'living-room', 'name':'Living Room', 'enabled':state['enabled'],
             'key':state['key'], 'dnd':state['dnd'], 'endpoint':{'port':peer['port'], 'tls':state['tls']}})
 
@@ -32,9 +38,19 @@ async def outgoing_env(monkeypatch):
         if not verifier.verify(auth, body['call'], 'phone-test'):
             raise web.HTTPForbidden()
         peer['invite'] = body
+        if 'invite_started' in state:
+            state['invite_started'].set()
         if state['invite_gate'] is not None:
             await state['invite_gate'].wait()
-        return web.json_response({'status':'ringing', 'video':False})
+        if 'invite_chunks' in state:
+            response = web.StreamResponse()
+            await response.prepare(request)
+            first, second = state['invite_chunks']
+            await response.write(first)
+            await asyncio.sleep(0.02)
+            await response.write(second)
+            return response
+        return web.json_response({'status':state.get('invite_status', 'ringing'), 'video':False})
 
     async def signal(request):
         auth = request.headers.get('Authorization','').removeprefix('Bearer ')
@@ -79,8 +95,28 @@ async def answer(bridge, call, client, action='answer'):
                              headers={'Authorization':'Bearer '+signed}, json={'action':action})
 
 
-async def test_outgoing_answer_audio_and_hangup(outgoing_env):
-    bridge, discovery, peer, _, client, received, actions, events = outgoing_env
+async def test_fragmented_invite_response_at_size_limit(outgoing_env):
+    bridge, _, _, state, *_ = outgoing_env
+    reply = b'{"status":"ringing"}'.ljust(MAX_KIOSK_JSON)
+    state['invite_chunks'] = (reply[:5], reply[5:])
+    await bridge.place_call(object(), 'living-room')
+    assert bridge.snapshot()['state'] == 'calling'
+
+
+async def test_chunked_invite_response_over_size_limit_ends_call(outgoing_env):
+    bridge, _, _, state, *_ = outgoing_env
+    # Even a complete JSON object in the first chunk is subject to the full limit.
+    state['invite_chunks'] = (b'{"status":"ringing"}'.ljust(MAX_KIOSK_JSON), b' ')
+    with pytest.raises(ValueError, match='Could not start the kiosk call') as exc:
+        await bridge.place_call(object(), 'living-room')
+    assert str(exc.value.__cause__) == 'Kiosk response too large'
+    assert bridge.call is None
+
+
+@pytest.mark.parametrize('invite_status', ['ringing', 'auto'])
+async def test_outgoing_answer_audio_and_hangup(outgoing_env, invite_status):
+    bridge, discovery, peer, state, client, received, actions, events = outgoing_env
+    state['invite_status'] = invite_status
     owner=object()
     await discovery.probe(discovery.peers['living-room'])
     assert discovery.snapshot()[0]['status'] == 'ready'
@@ -88,9 +124,12 @@ async def test_outgoing_answer_audio_and_hangup(outgoing_env):
     call = bridge.call.call_id
     assert peer['invite']['from']['id'] == 'phone-test' and peer['invite']['from']['port'] == bridge.port
     assert bridge.snapshot()['state'] == 'calling'
+    assert bridge.snapshot()['invite_status'] == invite_status
+    assert events[-1][0]['invite_status'] == invite_status
     assert (await answer(bridge,call,client)).status == 200
     assert '"on": false' in (await asyncio.wait_for(received.get(),2))
     assert bridge.snapshot()['state'] == 'in_call'
+    assert 'invite_status' not in bridge.snapshot()
     pcm = b'\x12\x00\x34\x00'
     await peer['ws'].send_bytes(pcm)
     for _ in range(100):
@@ -103,6 +142,34 @@ async def test_outgoing_answer_audio_and_hangup(outgoing_env):
     assert await asyncio.wait_for(received.get(),2) == pcm
     await bridge.end(owner=owner)
     assert actions[-1]=='hangup' and bridge.snapshot()['state']=='idle'
+    assert 'invite_status' not in bridge.snapshot()
+
+
+async def test_early_answer_before_invite_response_keeps_connected_state(outgoing_env):
+    bridge, _, peer, state, client, received, _, events = outgoing_env
+    state.update(invite_started=asyncio.Event(), invite_gate=asyncio.Event(), invite_status='auto')
+    dialing = asyncio.create_task(bridge.place_call(object(), 'living-room'))
+    try:
+        await asyncio.wait_for(state['invite_started'].wait(), 2)
+        assert bridge.snapshot()['state'] == 'calling'
+        assert 'invite_status' not in bridge.snapshot()
+        assert (await answer(bridge, peer['invite']['call'], client)).status == 200
+        await asyncio.wait_for(received.get(), 2)
+    finally:
+        state['invite_gate'].set()
+        await dialing
+    assert bridge.snapshot()['state'] == 'in_call'
+    assert all('invite_status' not in event for event, _ in events)
+
+
+async def test_unanswered_outgoing_call_reports_no_answer(outgoing_env):
+    bridge, _, peer, _, _, _, actions, events = outgoing_env
+    await bridge.place_call(object(), 'living-room')
+    await bridge._expire(bridge.call, 0, 'cancel')
+    assert actions == ['cancel']
+    assert peer['ws'] is None
+    assert events[-1][0]['state'] == 'idle'
+    assert events[-1][0]['reason'] == 'No answer'
 
 
 async def test_outgoing_cancel_decline_and_bad_key(outgoing_env):
@@ -204,3 +271,31 @@ async def test_disconnect_during_invite_sends_cancel_after_accept(outgoing_env):
         await task
     assert actions == ['cancel', 'cancel']
     assert bridge.call is None
+
+
+@pytest.mark.parametrize('reopen', [False, True])
+async def test_leaving_card_during_identity_check_prevents_invite(outgoing_env, reopen):
+    bridge, _, peer, state, *_ = outgoing_env
+    state.update(probe_started=asyncio.Event(), probe_gate=asyncio.Event())
+    connection = Mock(subscriptions={})
+    connection.user.id = 'allowed'
+    active = {'bridge': bridge, 'entry': SimpleNamespace(data={'user_id': 'allowed'}), 'subscribers': {}}
+    hass = SimpleNamespace(data={'kiosk_phone_intercom': {'entries': {'phone': active}}})
+    ws_subscribe(hass, connection, {'id': 1, 'entry_id': 'phone'})
+    command = {'id': 2, 'entry_id': 'phone', 'kiosk_id': 'living-room'}
+    dialing = asyncio.create_task(ws_call.__wrapped__(hass, connection, command))
+    try:
+        await asyncio.wait_for(state['probe_started'].wait(), 2)
+        connection.subscriptions.pop(1)()
+        if reopen:
+            ws_subscribe(hass, connection, {'id': 3, 'entry_id': 'phone'})
+    finally:
+        state['probe_gate'].set()
+        await dialing
+    assert bridge.call is None
+    assert peer['invite'] is None
+    connection.send_error.assert_called_once_with(2, 'call_error', 'The intercom card was closed before the call started')
+    if reopen:
+        await ws_call.__wrapped__(hass, connection, {**command, 'id': 4})
+        assert peer['invite'] is not None
+        connection.send_result.assert_called_with(4)

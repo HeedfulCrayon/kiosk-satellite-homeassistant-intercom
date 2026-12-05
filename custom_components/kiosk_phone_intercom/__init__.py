@@ -16,8 +16,8 @@ from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 
 from .bridge import Bridge, LAN_NETWORKS
-from .const import DOMAIN, NAME
-from .dashboard import ensure_dashboard
+from .const import DO_NOT_DISTURB, DOMAIN, NAME
+from .dashboard import ensure_dashboard, remove_dashboard_view
 from .discovery import IdentityCoordinator, KioskDiscovery, safe_admin_origin
 from .mdns import Announcer, announcement
 from .network import async_available_networks
@@ -144,7 +144,8 @@ async def async_setup_entry(hass, entry):
     context = await hass.async_add_executor_job(server_context, local_ip) if tls else None
     bridge = Bridge(d['key'], local_ip, d['port'], virtual_id,
                     d['display_name'], publish, notify, management_url=lambda: management_target(hass, entry, local_ip),
-                    call_ended=clear_notification, tls=tls, ssl_context=context)
+                    call_ended=clear_notification, tls=tls, ssl_context=context,
+                    do_not_disturb=lambda: entry.options.get(DO_NOT_DISTURB, False))
     try:
         await bridge.start()
         packet = announcement(virtual_id, d['display_name'], local_ip, d['port'])
@@ -191,6 +192,10 @@ async def async_unload_entry(hass, entry):
         await active['discovery'].stop()
         await active['bridge'].stop()
     return True
+
+
+async def async_remove_entry(hass, entry):
+    await remove_dashboard_view(hass, entry)
 
 
 def get_active(hass, connection, msg, *, management=False):
@@ -253,7 +258,9 @@ def ws_subscribe(hass, connection, msg):
     connection.send_event(message_id, {'type': 'state', **active['bridge'].snapshot()})
 
 
-@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/action', probatio.Required('action'): str, probatio.Optional('entry_id'): str, probatio.Optional('dashboard_path'): str})
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/action', probatio.Required('action'): str,
+                                  probatio.Optional('call_id'): str, probatio.Optional('entry_id'): str,
+                                  probatio.Optional('dashboard_path'): str})
 @websocket_api.async_response
 async def ws_action(hass, connection, msg):
     active = get_active(hass, connection, msg)
@@ -265,9 +272,9 @@ async def ws_action(hass, connection, msg):
     try:
         action = msg['action']
         if action == 'answer':
-            await active['bridge'].answer(connection)
+            await active['bridge'].answer(connection, call_id=msg.get('call_id'))
         elif action in ('decline', 'hangup'):
-            await active['bridge'].end(owner=connection)
+            await active['bridge'].end(owner=connection, call_id=msg.get('call_id'))
         else:
             raise ValueError('Unknown action')
     except ValueError as exc:
@@ -310,11 +317,14 @@ async def ws_call(hass, connection, msg):
     active = get_active(hass, connection, msg)
     if not active:
         return
-    if connection not in active['subscribers']:
+    subscribers = active['subscribers']
+    subscription = subscribers.get(connection)
+    if subscription is None:
         connection.send_error(msg['id'], 'not_subscribed', 'Open the intercom card first')
         return
     try:
-        await active['bridge'].place_call(connection, msg['kiosk_id'])
+        await active['bridge'].place_call(
+            connection, msg['kiosk_id'], still_subscribed=lambda: subscribers.get(connection) is subscription)
     except (ValueError, ConnectionError) as exc:
         connection.send_error(msg['id'], 'call_error', str(exc))
         return

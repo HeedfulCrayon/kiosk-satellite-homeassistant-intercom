@@ -1,11 +1,14 @@
 """Minimal periodic DNS-SD announcement for Kiosk Satellite's fleet parser."""
 import asyncio
 import ipaddress
+import logging
 import socket
 import struct
 
+_LOGGER = logging.getLogger(__name__)
 SERVICE = "_kiosk-satellite._tcp.local"
 GROUP = ("224.0.0.251", 5353)
+ANNOUNCE_INTERVAL = 25
 
 
 def dns_name(name):
@@ -55,8 +58,11 @@ class Announcer:
 
     async def _run(self):
         while True:
-            self.sock.sendto(self.packet, GROUP)
-            await asyncio.sleep(25)
+            try:
+                self.sock.sendto(self.packet, GROUP)
+            except OSError as err:
+                _LOGGER.debug("Could not send mDNS announcement on %s: %s", self.ip, err)
+            await asyncio.sleep(ANNOUNCE_INTERVAL)
 
     async def stop(self):
         if self.task:
@@ -65,6 +71,8 @@ class Announcer:
                 await self.task
             except asyncio.CancelledError:
                 pass
+            except Exception:
+                _LOGGER.exception("Virtual phone mDNS announcer stopped unexpectedly")
         if self.sock:
             try:
                 self.sock.sendto(self.goodbye, GROUP)

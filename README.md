@@ -40,9 +40,13 @@ To add another phone, add the integration again and choose that phone's user, no
 
 If you are updating from an earlier version, your saved settings and dashboard edits are kept. Existing dashboards are not deleted.
 
+Removing a phone from **Settings → Devices & services** also removes its original, unedited view. After the last phone is removed, the integration can delete the empty dashboard it created. It keeps edited views, custom dashboard content, and older dashboards whose ownership it cannot verify.
+
 To change encryption later, use the phone device’s **Encrypt intercom communications** switch in Home Assistant. Changing the setting reloads the phone integration and ends its active call. Encrypted calls use an additional automatically assigned TCP port on Home Assistant; kiosks must be able to reach it. The integration generates a temporary self-signed certificate when it starts.
 
 ## Using the intercom
+
+When you call a kiosk, the phone shows whether someone needs to answer there or the kiosk will answer automatically after its countdown. **No answer** means the kiosk did not pick up. **Unable to connect audio** means it answered but the audio connection failed.
 
 When a kiosk calls, open the Phone Intercom dashboard to answer or decline.
 
@@ -56,6 +60,10 @@ Keep the Companion app open to the intercom view and your phone unlocked while y
 
 From a kiosk's device menu, select the virtual phone to open its overview. You can use the device menu there to return to a discovered kiosk or open the Phone Intercom dashboard.
 
+### Do not disturb
+
+Open the phone's device in **Settings → Devices & services** and turn on **Do not disturb** to block new incoming calls and their notifications. You can still call a kiosk, and a call that is already ringing or connected continues. Each phone remembers its setting when Home Assistant restarts. To schedule quiet hours, use the switch in a Home Assistant automation.
+
 ### Incoming-call notifications
 
 In **Settings → Devices & services**, open a phone's integration and its device to change its configuration entities. **Notification channel** selects an Android Companion app notification channel; leave it empty for the default. **Notification vibration pattern** accepts comma-separated durations in milliseconds, alternating off and on (for example, `0, 500, 200, 500`). Leave it empty to use the channel's existing setting. **Keep call notification until call ends** makes the notification persistent and keeps it visible when tapped; the integration sends a clear command when the call ends. Settings apply to subsequent calls and are independent for each phone.
@@ -67,9 +75,10 @@ The intercom carries audio only. It is not a background calling service, and not
 ## If something isn't working
 
 - **A kiosk or phone doesn't appear:** Check that the kiosk's discovery and intercom settings are enabled, that it uses the same key, and that it can reach Home Assistant. Allow a little time for devices to appear.
+- **A screenless kiosk rings and nobody picks up.** Check **Answer mode** on the kiosk's remote admin **Intercom** tab. In **Ring** mode, press the Action button on a supported Echo Dot running Kiosk Satellite. For unattended pickup, select **Answer automatically**. The kiosk chimes and waits three seconds before connecting. [Kiosk Satellite intercom settings](https://github.com/jxlarrea/kiosk-satellite/blob/main/docs/intercom.md#a-call-coming-in) · [Echo Dot button guide](https://github.com/jxlarrea/kiosk-satellite/blob/main/docs/echo-dot.md#the-buttons)
 - **You don't receive a notification:** Check notification permission in the Companion app and make sure you selected the correct phone during setup.
 - **You can't be heard:** Allow microphone access, keep the intercom view open, and hold the talk button or switch to hands-free. Check the kiosk's microphone and talk settings too.
-- **The dashboard doesn't appear:** Check Home Assistant's notifications for a Phone Intercom setup message. Existing dashboard views are not overwritten.
+- **The dashboard doesn't appear.** Check Home Assistant's notifications for a Phone Intercom setup message. If you manage Lovelace resources in YAML, add `/kiosk_phone_intercom/card.js` to your existing `lovelace.resources` list with `type: module`, reload the resources, then reload the integration. To restore a card on an existing phone view, add a Manual card with `type: custom:kiosk-phone-intercom-card`. If the same user has several phones, set the card's `entry_id` to the value in that phone's management page URL.
 
 ## About Kiosk Satellite
 

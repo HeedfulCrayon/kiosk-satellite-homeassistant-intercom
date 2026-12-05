@@ -126,6 +126,8 @@ async def main():
         channel_id = setting_id('text', 'notification_channel')
         vibration_id = setting_id('text', 'notification_vibration')
         persistent_id = setting_id('switch', 'notification_persistent')
+        dnd_id = setting_id('switch', 'do_not_disturb')
+        assert dnd_id and hass.states.get(dnd_id).state == 'off'
         assert channel_id and vibration_id and persistent_id
         await hass.services.async_call('text', 'set_value', {'entity_id': channel_id, 'value': 'Intercom'}, blocking=True)
         await hass.services.async_call('text', 'set_value', {'entity_id': vibration_id, 'value': '0, 500'}, blocking=True)
@@ -174,7 +176,7 @@ async def main():
             if not bearer.startswith('Bearer ') or not verifier.verify(bearer[7:], body['call'], bridge.virtual_id):
                 raise web.HTTPForbidden()
             mock_data['invite'] = body
-            return web.json_response({'status':'ringing','video':False})
+            return web.json_response({'status':'auto','video':False})
         async def on_audio(request):
             if not verifier.verify(request.query.get('token',''), request.match_info['call'], bridge.virtual_id):
                 raise web.HTTPForbidden()
@@ -251,6 +253,9 @@ async def main():
                     async with session.ws_connect(f'http://127.0.0.1:{bridge_port}/api/intercom/audio/call1',params={'token':t()}) as kiosk:
                         await kiosk.receive_json()
                         await next_matching(phone,lambda x:x.get('event',{}).get('state')=='in_call')
+                        await hass.services.async_call('switch', 'turn_on', {'entity_id': dnd_id}, blocking=True)
+                        async with session.get(f'http://127.0.0.1:{bridge_port}/api/intercom/identity') as identity:
+                            assert (await identity.json())['dnd'] is True
                         pcm=b'\x00\x01\x02\x03'
                         await kiosk.send_bytes(pcm)
                         msg=await next_matching(phone,lambda x:x.get('event',{}).get('type')=='audio')
@@ -282,6 +287,8 @@ async def main():
                         await asyncio.sleep(.05)
                     assert bridge.discovery.peers['kiosk123'].status=='ready'
                     await phone.send_json({'id':6,'type':'kiosk_phone_intercom/call','kiosk_id':'kiosk123'})
+                    mode_event = await next_matching(phone, lambda x: x.get('event', {}).get('invite_status') == 'auto')
+                    assert mode_event['event']['state'] == 'calling'
                     result=await next_matching(phone,lambda x:x.get('id')==6 and x.get('type')=='result')
                     assert result['success'], result
                     call_id=mock_data['invite']['call']
@@ -307,7 +314,7 @@ async def main():
                         msg = await next_matching(phone, lambda x: x.get('id') in pending and x.get('type')=='result')
                         assert msg['success'], msg
                         pending.remove(msg['id'])
-                    await phone.send_json({'id':11,'type':'kiosk_phone_intercom/action','action':'hangup'})
+                    await phone.send_json({'id':11,'type':'kiosk_phone_intercom/action','action':'hangup','call_id':call_id})
                     assert (await next_matching(phone,lambda x:x.get('id')==11 and x.get('type')=='result'))['success']
             # Simulate a 0.2 upgrade with a previously generated, edited dashboard.
             saved_data = dict(entry.data)
@@ -319,6 +326,7 @@ async def main():
             assert hass.states.get(channel_id).state == 'Intercom'
             assert hass.states.get(vibration_id).state == '0, 500'
             assert hass.states.get(persistent_id).state == 'on'
+            assert hass.states.get(dnd_id).state == 'on'
             assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
             # Reconfigure the network through Home Assistant without replacing the entry.
             async with ClientSession(headers={'Authorization': 'Bearer '+access}) as admin:
@@ -383,11 +391,25 @@ async def main():
                     await ws.send_json({'id':3, 'type':'kiosk_phone_intercom/subscribe'})
                     result = await next_matching(ws, lambda x:x.get('id') == 3 and x.get('type') == 'result')
                     assert not result['success'] and result['error']['code'] == 'entry_required', result
+                    path = second.data['managed_dashboard']
+                    await ws.send_json({'id':4, 'type':'lovelace/config', 'url_path':path})
+                    config = (await next_matching(ws, lambda x:x.get('id') == 4))['result']
+                    assert config['kiosk_phone_intercom_owner'] == second.data['dashboard_owner']
+                    await ws.send_json({'id':5, 'type':'lovelace/config/save', 'url_path':path, 'config':config})
+                    assert (await next_matching(ws, lambda x:x.get('id') == 5))['success']
             assert await hass.config_entries.async_unload(second.entry_id)
             assert entry.entry_id in hass.data['kiosk_phone_intercom']['entries']
-            print('PASS: setup, dashboard preservation, upgrade, multiple phone routing and unloading, calls and audio')
+            assert len((await shared_dashboard.async_load(False))['views']) == 2
+            await hass.config_entries.async_remove(second.entry_id)
+            assert [v['title'] for v in (await shared_dashboard.async_load(False))['views']] == ['Test Phone']
+            await hass.config_entries.async_remove(entry.entry_id)
+            assert path not in hass.data[LOVELACE_DATA].dashboards
+            assert (await existing.async_load(False))['views'][0]['title'] == 'Existing view'
+            assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
+            print('PASS: setup, dashboard preservation and removal, upgrade, multiple phone routing, calls and audio')
         finally:
-            await hass.config_entries.async_unload(entry.entry_id)
+            if hass.config_entries.async_get_entry(entry.entry_id):
+                await hass.config_entries.async_unload(entry.entry_id)
             await kiosk_advertiser.stop()
             await runner.cleanup()
             await hass.async_stop(force=True)

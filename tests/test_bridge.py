@@ -21,7 +21,12 @@ def token(call, sender=KIOSK, key=KEY):
 
 
 @pytest.fixture
-async def setup_peer():
+def phone_options():
+    return {}
+
+
+@pytest.fixture
+async def setup_peer(phone_options):
     signals, events, notifications = [], [], []
     verifier = TokenVerifier(KEY)
     async def signal(request):
@@ -37,7 +42,8 @@ async def setup_peer():
     port = site._server.sockets[0].getsockname()[1]
     async def notify(c): notifications.append(c.call_id)
     bridge = Bridge(KEY, '127.0.0.1', 0, VIRTUAL, 'Phone',
-                    lambda event, owner: events.append((event, owner)), notify)
+                    lambda event, owner: events.append((event, owner)), notify,
+                    do_not_disturb=lambda: phone_options.get('dnd', False))
     await bridge.start()
     bridge_port = bridge.runner.sites.copy().pop()._server.sockets[0].getsockname()[1]
     client = ClientSession()
@@ -94,6 +100,32 @@ async def test_wrong_key_replay_busy_and_cancel(setup_peer):
     assert (await invite(client, base, port, tok=first)).status == 403
 
 
+async def test_do_not_disturb_advertises_and_silences_new_calls(setup_peer, phone_options):
+    bridge, base, port, _, events, notifications, client = setup_peer
+    identity_url = base + '/api/intercom/identity'
+    assert (await (await client.get(identity_url)).json())['dnd'] is False
+
+    phone_options['dnd'] = True
+    assert (await (await client.get(identity_url)).json())['dnd'] is True
+    assert (await invite(client, base, port, key='wrong')).status == 403
+    refused = await invite(client, base, port)
+    assert refused.status == 200 and await refused.json() == {'status': 'dnd'}
+    await asyncio.sleep(0)
+    assert bridge.call is None
+    assert events == [] and notifications == []
+
+    phone_options['dnd'] = False
+    assert (await (await client.get(identity_url)).json())['dnd'] is False
+    ringing = await invite(client, base, port, call='next-call')
+    assert (await ringing.json())['status'] == 'ringing'
+    phone_options['dnd'] = True
+    await bridge.answer(object())
+    refused = await invite(client, base, port, call='another-call')
+    assert (await refused.json())['status'] == 'dnd'
+    assert bridge.call.call_id == 'next-call' and bridge.call.state == 'connecting'
+    assert notifications == ['next-call']
+
+
 async def test_decline_and_invalid_audio(setup_peer):
     bridge, base, port, signals, _, _, client = setup_peer
     await invite(client, base, port)
@@ -132,6 +164,16 @@ async def test_missed_call_signals_and_releases_state(setup_peer):
     assert signals[-1][0] == {'action': 'missed'}
 
 
+async def test_answer_without_audio_reports_connection_timeout(setup_peer):
+    bridge, base, port, signals, events, _, client = setup_peer
+    await invite(client, base, port)
+    await bridge.answer(object())
+    await bridge._expire(bridge.call, 0, 'hangup')
+    assert signals[-1][0] == {'action': 'hangup'}
+    assert events[-1][0]['state'] == 'idle'
+    assert events[-1][0]['reason'] == 'Unable to connect audio'
+
+
 async def test_stale_cleanup_cannot_end_a_new_call(setup_peer):
     bridge, base, port, signals, _, _, client = setup_peer
     await invite(client, base, port, call='first')
@@ -140,6 +182,23 @@ async def test_stale_cleanup_cannot_end_a_new_call(setup_peer):
     await invite(client, base, port, call='second')
     await bridge.end(expected=old)
     assert bridge.call.call_id == 'second'
+
+
+async def test_stale_card_actions_cannot_answer_or_end_a_new_call(setup_peer):
+    bridge, base, port, signals, _, _, client = setup_peer
+    owner = object()
+    await invite(client, base, port, call='first')
+    await bridge.end(notify_peer=False)
+    await invite(client, base, port, call='second')
+    with pytest.raises(ValueError, match='call has ended'):
+        await bridge.answer(owner, call_id='first')
+    with pytest.raises(ValueError, match='call has ended'):
+        await bridge.end(owner=owner, call_id='first')
+    assert bridge.call.call_id == 'second' and bridge.call.state == 'ringing'
+    assert signals == []
+    await bridge.answer(owner, call_id='second')
+    await bridge.end(owner=owner, call_id='second')
+    assert [message['action'] for message, _ in signals] == ['answer', 'hangup']
 
 
 async def test_any_valid_kiosk_can_call_but_bad_key_cannot(setup_peer):
@@ -164,6 +223,24 @@ async def test_talk_state_is_sent_only_by_call_owner(setup_peer):
         assert (await ws.receive_json()) == {'type':'talk', 'on':True}
         await bridge.set_talk(owner, False)
         assert (await ws.receive_json()) == {'type':'talk', 'on':False}
+
+
+async def test_audio_disconnect_on_first_frame_releases_phone(setup_peer, monkeypatch):
+    bridge, base, port, signals, _, _, client = setup_peer
+    await invite(client, base, port)
+    await bridge.answer(object())
+
+    async def disconnected(socket, message):
+        raise ConnectionResetError
+
+    monkeypatch.setattr(web.WebSocketResponse, 'send_json', disconnected)
+    async with client.ws_connect(base + '/api/intercom/audio/call1', params={'token': token('call1')}) as ws:
+        await asyncio.wait_for(ws.receive(), 2)
+
+    assert bridge.snapshot()['reason'] == 'Audio connection lost'
+    assert signals[-1][0] == {'action': 'hangup'}
+    response = await invite(client, base, port, call='next-call')
+    assert (await response.json())['status'] == 'ringing'
 
 
 async def test_audio_is_dropped_when_talk_is_released(setup_peer):

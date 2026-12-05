@@ -4,11 +4,15 @@ from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from custom_components.kiosk_phone_intercom.dashboard import ensure_dashboard
+import pytest
+
+from custom_components.kiosk_phone_intercom.dashboard import DASHBOARD_OWNER, ensure_dashboard, remove_dashboard_view
 from homeassistant.components.lovelace.const import LOVELACE_DATA
 
 
 class Dashboard:
+    mode = 'storage'
+
     def __init__(self, config=None):
         self.config = config or {'views': []}
     async def async_load(self, force): return deepcopy(self.config)
@@ -79,3 +83,90 @@ async def test_migrates_separate_dashboards_without_deleting_or_modifying_origin
     assert dashboards['second'].config['views'][0]['title'] == 'My edits'
     assert dashboards['first'].config['views'][0]['title'] == 'Original'
     assert dashboards['first'].config['views'][1]['visible'] == [{'user': 'b'}]
+
+
+@pytest.fixture
+async def managed_phone(monkeypatch):
+    hass, collection, dashboards, entries = make_env()
+    monkeypatch.setattr('custom_components.kiosk_phone_intercom.dashboard.ensure_resource', AsyncMock())
+    monkeypatch.setattr('custom_components.kiosk_phone_intercom.dashboard.dashboards_collection', lambda hass: collection)
+    monkeypatch.setattr('custom_components.kiosk_phone_intercom.dashboard.frontend.async_panel_exists', lambda hass, path: False)
+    phone = entry('ABC', 'user-a', 'Alice')
+    entries.append(phone)
+    await ensure_dashboard(hass, phone)
+    return hass, phone, dashboards[phone.data['managed_dashboard']], collection
+
+
+async def test_remove_only_phone_view_then_last_generated_dashboard(managed_phone):
+    hass, first, dashboard, collection = managed_phone
+    second = entry('DEF', 'user-b', 'Bob')
+    entries = hass.config_entries.async_entries('kiosk_phone_intercom')
+    entries.append(second)
+    await ensure_dashboard(hass, second)
+    entries.remove(first)
+    await remove_dashboard_view(hass, first)
+    assert [v['title'] for v in dashboard.config['views']] == ['Bob']
+    entries.remove(second)
+    await remove_dashboard_view(hass, second)
+    assert not collection.items
+    await remove_dashboard_view(hass, second)  # Repeated removal is harmless.
+
+
+@pytest.mark.parametrize('change', ['edited_view', 'extra_view', 'config', 'settings', 'replaced', 'legacy'])
+async def test_preserve_user_and_legacy_dashboards(managed_phone, change):
+    hass, phone, dashboard, collection = managed_phone
+    config = dashboard.config
+    if change == 'edited_view':
+        config['views'][0]['cards'].append({'type': 'markdown', 'content': 'My custom card'})
+    elif change == 'extra_view':
+        config['views'].append({'title': 'House', 'cards': []})
+    elif change == 'config':
+        config['title'] = 'My dashboard'
+    elif change == 'settings':
+        collection.items[0]['title'] = 'My sidebar title'
+    elif change == 'replaced':
+        # A newly created dashboard can reuse both the URL and the collection ID.
+        del config[DASHBOARD_OWNER]
+    elif change == 'legacy':
+        del config[DASHBOARD_OWNER]
+        del phone.data['dashboard_owner']
+    expected = deepcopy(config)
+    if change not in ('edited_view', 'replaced'):
+        expected['views'].pop(0)
+    await remove_dashboard_view(hass, phone)
+    assert len(collection.items) == 1
+    assert dashboard.config == expected
+
+
+async def test_add_phone_after_dashboard_edit_removes_marker(managed_phone):
+    hass, first, dashboard, _ = managed_phone
+    del dashboard.config[DASHBOARD_OWNER]
+    dashboard.config['views'][0]['title'] = 'My phone'
+    second = entry('DEF', 'user-b', 'Bob')
+    hass.config_entries.async_entries('kiosk_phone_intercom').append(second)
+    await ensure_dashboard(hass, second)
+    assert [view['title'] for view in dashboard.config['views']] == ['My phone', 'Bob']
+    assert second.data['dashboard_owner'] == first.data['dashboard_owner']
+    await remove_dashboard_view(hass, second)
+    assert len(dashboard.config['views']) == 2
+
+
+async def test_dashboard_replaced_while_reading_config(managed_phone, monkeypatch):
+    hass, phone, dashboard, collection = managed_phone
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def cold_load(force):
+        started.set()
+        await resume.wait()
+        return dashboard.config
+
+    monkeypatch.setattr(dashboard, 'async_load', cold_load)
+    removal = asyncio.create_task(remove_dashboard_view(hass, phone))
+    await started.wait()
+    original = collection.items[0]
+    await collection.async_delete_item(original['id'])
+    await collection.async_create_item(original)
+    resume.set()
+    await removal
+    assert len(collection.items) == 1
+    assert collection.dashboards[original['url_path']] is not dashboard

@@ -2,7 +2,6 @@
 import asyncio
 from dataclasses import dataclass
 import ipaddress
-import json
 import logging
 import re
 import time
@@ -13,7 +12,7 @@ from aiohttp import ClientError
 from zeroconf import IPVersion, ServiceStateChange
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo
 from .auth import fingerprint
-from .bridge import LAN_NETWORKS
+from .bridge import LAN_NETWORKS, read_kiosk_json
 
 _LOGGER = logging.getLogger(__name__)
 SERVICE = '_kiosk-satellite._tcp.local.'
@@ -46,14 +45,11 @@ class IdentityCoordinator:
                 async with session.get(url, ssl=False if tls else None, allow_redirects=False) as response:
                     if response.status == 429:
                         rate_limited = True
-                    elif response.status != 200 or response.content_length and response.content_length > 16384:
+                    elif response.status != 200:
                         raise ValueError('identity refused')
                     else:
                         rate_limited = False
-                        raw = await response.content.read(16385)
-                        if len(raw) > 16384:
-                            raise ValueError('identity too large')
-                        data = json.loads(raw)
+                        data = await read_kiosk_json(response)
                 if rate_limited:
                     if attempt == 0:
                         await asyncio.sleep(PROBE_INTERVAL)

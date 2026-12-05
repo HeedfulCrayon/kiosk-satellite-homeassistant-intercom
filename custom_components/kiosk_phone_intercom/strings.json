@@ -1,4 +1,11 @@
 {
+  "entity": {
+    "switch": {
+      "do_not_disturb": {
+        "name": "Do not disturb"
+      }
+    }
+  },
   "config": {
     "step": {
       "user": {

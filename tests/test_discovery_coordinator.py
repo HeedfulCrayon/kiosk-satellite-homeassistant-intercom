@@ -21,9 +21,12 @@ class Session:
         await asyncio.sleep(0)
         status = self.statuses.pop(0)
         raw = json.dumps(self.identity).encode()
-        async def read(limit):
-            return raw[:limit]
-        yield SimpleNamespace(status=status, content_length=len(raw), content=SimpleNamespace(read=read))
+        stream = asyncio.StreamReader()
+        stream.feed_data(raw[:5])
+        loop = asyncio.get_running_loop()
+        loop.call_soon(stream.feed_data, raw[5:])
+        loop.call_soon(stream.feed_eof)
+        yield SimpleNamespace(status=status, content_length=len(raw), content=stream)
 
 
 def phone(coordinator, session, key):

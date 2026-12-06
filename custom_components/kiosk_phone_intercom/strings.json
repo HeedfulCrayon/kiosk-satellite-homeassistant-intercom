@@ -3,6 +3,20 @@
     "switch": {
       "do_not_disturb": {
         "name": "Do not disturb"
+      },
+      "notification_persistent": {
+        "name": "Keep call notification until call ends"
+      },
+      "intercom_tls": {
+        "name": "Encrypt intercom communications"
+      }
+    },
+    "text": {
+      "notification_channel": {
+        "name": "Notification channel"
+      },
+      "notification_vibration": {
+        "name": "Notification vibration pattern"
       }
     }
   },
@@ -35,6 +49,24 @@
       "port_in_use": "Another phone is already using this port.",
       "network_unavailable": "No enabled LAN IPv4 network is available. Check Home Assistant network settings and try again.",
       "invalid_network": "Select an available network."
+    }
+  },
+  "common": {
+    "notification_title": "Intercom call",
+    "notification_message": "{caller} is calling",
+    "notification_open": "Open",
+    "notification_decline": "Decline",
+    "management_title": "Phone Intercom management",
+    "management_error": "The virtual kiosk management page could not be registered. Check Home Assistant logs for a URL conflict.",
+    "setup_title": "Phone Intercom setup",
+    "setup_error": "Could not create the Phone Intercom dashboard or card resource. See the integration README for manual setup and the Home Assistant logs for details."
+  },
+  "exceptions": {
+    "invalid_vibration": {
+      "message": "Enter comma-separated non-negative millisecond values"
+    },
+    "encryption_reload_failed": {
+      "message": "Could not reload the phone intercom after changing encryption"
     }
   }
 }

@@ -1,0 +1,72 @@
+{
+  "entity": {
+    "switch": {
+      "do_not_disturb": {
+        "name": "Ne pas déranger"
+      },
+      "notification_persistent": {
+        "name": "Conserver la notification jusqu’à la fin de l’appel"
+      },
+      "intercom_tls": {
+        "name": "Chiffrer les communications interphone"
+      }
+    },
+    "text": {
+      "notification_channel": {
+        "name": "Canal de notification"
+      },
+      "notification_vibration": {
+        "name": "Motif de vibration des notifications"
+      }
+    }
+  },
+  "config": {
+    "step": {
+      "user": {
+        "title": "Kiosk Satellite HomeAssistant Intercom",
+        "description": "Sélectionnez l’utilisateur Home Assistant et saisissez la clé interphone partagée. Si plusieurs réseaux sont activés, choisissez celui auquel vos kiosques peuvent accéder.",
+        "data": {
+          "key": "Clé interphone partagée",
+          "port": "Port d’écoute sur le réseau local",
+          "display_name": "Nom affiché sur le kiosque",
+          "user_id": "Utilisateur Home Assistant autorisé",
+          "network": "Réseau pour les connexions des kiosques",
+          "notify_entity": "Entité de notification de l’application Companion"
+        }
+      },
+      "reconfigure": {
+        "title": "Choisir le réseau",
+        "description": "Sélectionnez le réseau Home Assistant auquel vos kiosques peuvent accéder.",
+        "data": {
+          "network": "Réseau pour les connexions des kiosques"
+        }
+      }
+    },
+    "error": {
+      "invalid_notify": "Sélectionnez une entité de notification Companion activée disposant d’une action de notification.",
+      "invalid_key": "Saisissez la clé partagée.",
+      "invalid_user": "Choisissez un utilisateur Home Assistant actif.",
+      "port_in_use": "Un autre téléphone utilise déjà ce port.",
+      "network_unavailable": "Aucun réseau IPv4 local activé n’est disponible. Vérifiez les paramètres réseau de Home Assistant et réessayez.",
+      "invalid_network": "Sélectionnez un réseau disponible."
+    }
+  },
+  "common": {
+    "notification_title": "Appel interphone",
+    "notification_message": "{caller} vous appelle",
+    "notification_open": "Ouvrir",
+    "notification_decline": "Refuser",
+    "management_title": "Gestion de l’interphone téléphonique",
+    "management_error": "La page de gestion du kiosque virtuel n’a pas pu être enregistrée. Consultez les journaux Home Assistant pour vérifier si l’URL est déjà utilisée.",
+    "setup_title": "Configuration de l’interphone téléphonique",
+    "setup_error": "Impossible de créer le tableau de bord ou la ressource de carte de l’interphone téléphonique. Consultez le README de l’intégration pour la configuration manuelle et les journaux Home Assistant pour plus de détails."
+  },
+  "exceptions": {
+    "invalid_vibration": {
+      "message": "Saisissez des valeurs positives ou nulles en millisecondes, séparées par des virgules"
+    },
+    "encryption_reload_failed": {
+      "message": "Impossible de recharger l’interphone téléphonique après la modification du chiffrement"
+    }
+  }
+}

@@ -3,7 +3,7 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 
-from .const import DO_NOT_DISTURB
+from .const import DO_NOT_DISTURB, DOMAIN
 from .notification_settings import STICKY, device_info, save_option
 
 
@@ -47,7 +47,7 @@ class DoNotDisturbSwitch(_PhoneOptionSwitch):
 class PersistentNotificationSwitch(_PhoneOptionSwitch):
     option = STICKY
     _attr_entity_category = EntityCategory.CONFIG
-    _attr_name = 'Keep call notification until call ends'
+    _attr_translation_key = 'notification_persistent'
     _attr_icon = 'mdi:bell-ring-outline'
 
 
@@ -56,7 +56,7 @@ class IntercomEncryptionSwitch(SwitchEntity):
 
     _attr_has_entity_name = True
     _attr_entity_category = EntityCategory.CONFIG
-    _attr_name = 'Encrypt intercom communications'
+    _attr_translation_key = 'intercom_tls'
     _attr_icon = 'mdi:lock-outline'
 
     def __init__(self, entry):
@@ -74,7 +74,8 @@ class IntercomEncryptionSwitch(SwitchEntity):
         self.hass.config_entries.async_update_entry(
             self.entry, data={**self.entry.data, 'tls': enabled})
         if not await self.hass.config_entries.async_reload(self.entry.entry_id):
-            raise HomeAssistantError('Could not reload the phone intercom after changing encryption')
+            raise HomeAssistantError('Could not reload the phone intercom after changing encryption',
+                                     translation_domain=DOMAIN, translation_key='encryption_reload_failed')
 
     async def async_turn_on(self, **kwargs):
         await self._set_encryption(True)

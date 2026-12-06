@@ -74,6 +74,9 @@ async def main():
                 'display_name':'Test Phone', 'user_id':user.id}
         # The real UI uses this REST endpoint; its flow context does not include a user_id.
         async with ClientSession(headers={'Authorization': 'Bearer '+access}) as admin:
+            async with admin.get(f'http://127.0.0.1:{ha_port}/kiosk_phone_intercom/frontend-translations/fr.json') as response:
+                assert response.status == 200
+                assert (await response.json())['Answer'] == 'Répondre'
             # An unrelated existing dashboard must never be overwritten.
             async with admin.ws_connect(f'http://127.0.0.1:{ha_port}/api/websocket') as admin_ws:
                 await admin_ws.receive_json()
@@ -143,6 +146,23 @@ async def main():
                 started.set()
                 await release.wait()
         hass.services.async_register('notify', 'mobile_app_test', fake_notify)
+        # Notifications use HA's system language, even without a frontend session.
+        delay_notification = False
+        translated_call = SimpleNamespace(action='translated', name='Cuisine')
+        bridge.call = translated_call
+        hass.config.language = 'fr'
+        await bridge.notify(translated_call)
+        assert notifications[-1]['title'] == 'Appel interphone', notifications[-1]
+        assert notifications[-1]['message'] == 'Cuisine vous appelle'
+        assert [action['title'] for action in notifications[-1]['data']['actions']] == ['Ouvrir', 'Refuser']
+        hass.config.language = 'de'
+        await bridge.notify(translated_call)
+        assert notifications[-1]['title'] == 'Intercom call'
+        assert notifications[-1]['message'] == 'Cuisine is calling'
+        assert [action['title'] for action in notifications[-1]['data']['actions']] == ['Open', 'Decline']
+        hass.config.language = 'en'
+        notifications.clear()
+        delay_notification = True
         # A call ending during delivery must clear only after the send completes.
         race_call = SimpleNamespace(action='race', name='Test kiosk')
         bridge.call = race_call

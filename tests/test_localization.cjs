@@ -1,0 +1,51 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const {JSDOM} = require('jsdom');
+
+(async () => {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', {url:'https://ha.example/', runScripts:'outside-only'});
+  const w = dom.window;
+  const french = JSON.parse(fs.readFileSync('custom_components/kiosk_phone_intercom/frontend/translations/fr.json', 'utf8'));
+  let requested = 0;
+  w.fetch = async url => {
+    assert.equal(url, '/kiosk_phone_intercom/frontend-translations/fr.json');
+    requested++;
+    return {ok:true, json:async () => french};
+  };
+  const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+  w.eval(fs.readFileSync('custom_components/kiosk_phone_intercom/frontend/card.js', 'utf8'));
+  w.eval(fs.readFileSync('custom_components/kiosk_phone_intercom/frontend/management.js', 'utf8'));
+  let onEvent;
+  const hass = {language:'fr-CA', connection:{subscribeMessage:async cb => {onEvent = cb; return () => {}; }},
+    callWS:async msg => msg.type.endsWith('/management') ? {name:'Téléphone',state:'idle',kiosks:[],dashboard_path:'/phone'} : {}};
+  const card = w.document.createElement('kiosk-phone-intercom-card');
+  card.setConfig({entry_id:'phone'});
+  w.document.body.append(card); card.hass = hass;
+  const panel = w.document.createElement('kiosk-phone-management');
+  panel.hass = hass; w.document.body.append(panel);
+  await flush();
+  assert.equal(requested, 2);
+  assert.match(card.shadowRoot.textContent, /En attente d’un appel/);
+  assert.match(panel.shadowRoot.textContent, /Vue d’ensemble du kiosque virtuel/);
+  assert.equal(panel.shadowRoot.querySelector('.count').textContent, '0 détecté(s)');
+  onEvent({type:'state', state:'ringing', caller:'Cuisine', call_id:'1'});
+  assert.match(card.shadowRoot.textContent, /Cuisine vous appelle/);
+  assert.deepEqual([...card.shadowRoot.querySelectorAll('.buttons button')].map(b=>b.textContent), ['Répondre','Refuser']);
+  onEvent({type:'state', state:'idle', reason:'Call declined'});
+  assert.match(card.shadowRoot.textContent, /Appel refusé/);
+  onEvent({type:'state', state:'in_call', caller:'Cuisine', call_id:'1'});
+  const button = card.shadowRoot.querySelector('button.ptt');
+  button.dispatchEvent(new w.MouseEvent('pointerdown', {button:0,bubbles:true,cancelable:true}));
+  card.hass = {...hass, language:'en'};
+  assert.equal(card.shadowRoot.querySelector('button.ptt'), button, 'language change preserves held talk button');
+  button.dispatchEvent(new w.MouseEvent('pointerup', {button:0,bubbles:true,cancelable:true}));
+  await flush();
+  assert.equal(card.shadowRoot.querySelector('button.ptt').textContent, 'Hold to talk');
+  card.hass = {...hass, language:'de'};
+  panel.hass = {...hass, language:'de'};
+  await flush();
+  assert.equal(card.shadowRoot.querySelector('button.ptt').textContent, 'Hold to talk');
+  assert.match(panel.shadowRoot.textContent, /Virtual kiosk overview/);
+  panel.remove(); card.remove(); dom.window.close();
+  console.log('Localization simulation passed: French, language changes, fallback and held talk button');
+})().catch(error => {console.error(error);process.exitCode=1;});

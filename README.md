@@ -66,6 +66,8 @@ Open the phone's device in **Settings → Devices & services** and turn on **Do 
 
 ### Incoming-call notifications
 
+The interface supports English and French and follows the language selected in Home Assistant. Call notifications use Home Assistant’s system language; unsupported languages fall back to English.
+
 In **Settings → Devices & services**, open a phone's integration and its device to change its configuration entities. **Notification channel** selects an Android Companion app notification channel; leave it empty for the default. **Notification vibration pattern** accepts comma-separated durations in milliseconds, alternating off and on (for example, `0, 500, 200, 500`). Leave it empty to use the channel's existing setting. **Keep call notification until call ends** makes the notification persistent and keeps it visible when tapped; the integration sends a clear command when the call ends. Settings apply to subsequent calls and are independent for each phone.
 
 Android controls notification sounds in the phone's Companion app notification-channel settings, where you can select a sound for the chosen channel. On Android 8 and later, a channel's initial vibration pattern is retained by Android; change it in the phone's channel settings or choose a new channel if needed. Android 14 and later may allow persistent notifications to be dismissed manually. Delivery and clearing depend on the Companion app and the device. See the [Companion notification documentation](https://companion.home-assistant.io/docs/notifications/notifications-basic/) and [sound settings](https://companion.home-assistant.io/docs/notifications/notification-sounds/).

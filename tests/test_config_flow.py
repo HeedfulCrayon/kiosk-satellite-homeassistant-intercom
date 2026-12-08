@@ -77,6 +77,17 @@ async def test_reconfigure_changes_network_without_losing_credentials():
         flow.async_update_reload_and_abort.assert_called_once_with(entry, data_updates={'network': 'iot'})
 
 
+async def test_whisper_entity_is_optional_and_must_be_speech_to_text():
+    flow = flow_for()
+    with patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value={'lan': NETWORKS['lan']}):
+        created = await flow.async_step_user({**DATA, 'stt_entity': 'notify.phone'})
+        assert created['errors']['stt_entity'] == 'invalid_stt'
+        created = await flow.async_step_user({**DATA, 'stt_entity': 'stt.whisper'})
+        assert created['data']['stt_entity'] == 'stt.whisper'
+        created = await flow.async_step_user(DATA)
+        assert 'stt_entity' not in created['data']
+
+
 async def test_invalid_notify_entity_is_rejected():
     flow = flow_for()
     with patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value={'lan': NETWORKS['lan']}), \

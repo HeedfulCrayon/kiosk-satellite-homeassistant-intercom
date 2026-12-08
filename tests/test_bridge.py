@@ -51,9 +51,9 @@ async def setup_peer(phone_options):
     await client.close(); await bridge.stop(); await runner.cleanup()
 
 
-async def invite(client, base, port, call='call1', sender=KIOSK, key=KEY, tok=None):
+async def invite(client, base, port, call='call1', sender=KIOSK, key=KEY, tok=None, kind='call'):
     return await client.post(base + '/api/intercom/call', json={
-        'call':call,'kind':'call','from':{'id':sender,'name':'Kitchen','port':port}},
+        'call':call,'kind':kind,'from':{'id':sender,'name':'Kitchen','port':port}},
         headers={'Authorization':'Bearer ' + (tok or token(call, sender, key))})
 
 
@@ -290,3 +290,141 @@ async def test_management_landing_redirects_without_leaking_secrets(setup_peer):
     response = await client.get(base+'/', allow_redirects=False)
     assert response.status == 503
     assert KEY not in await response.text()
+
+
+async def test_announcement_plays_and_ends_without_hanging_up_the_kiosk(setup_peer):
+    bridge, base, port, signals, events, notifications, client = setup_peer
+    response = await invite(client, base, port, call='announce-1', kind='broadcast')
+    assert response.status == 200
+    assert await response.json() == {'status': 'listening', 'video': False}
+    await asyncio.sleep(0)
+    assert notifications == ['announce-1']
+    snap = bridge.snapshot()
+    assert (snap['state'], snap['kind'], snap['caller'], snap['caller_id']) == ('listening', 'broadcast', 'Kitchen', KIOSK)
+    pcm = b'\x01\x00\xff\x7f'
+    async with client.ws_connect(base.replace('http:', 'ws:') + '/api/intercom/audio/announce-1',
+                                  params={'token': token('announce-1')}) as ws:
+        assert await ws.receive_json() == {'type': 'talk', 'on': False}
+        assert bridge.snapshot()['state'] == 'listening'
+        await ws.send_bytes(pcm)
+        for _ in range(100):
+            if any(event.get('type') == 'audio' for event, _ in events):
+                break
+            await asyncio.sleep(.001)
+        heard = next(event['pcm'] for event, _ in events if event.get('type') == 'audio')
+        assert base64.b64decode(heard) == pcm
+        await ws.send_json({'type': 'end'})
+        await asyncio.wait_for(ws.receive(), 2)
+    assert bridge.call is None
+    assert bridge.snapshot()['reason'] == 'Announcement ended'
+    assert signals == []
+    follow = await invite(client, base, port, call='next-call')
+    assert (await follow.json())['status'] == 'ringing'
+
+
+async def test_dismissing_an_announcement_tells_only_this_phones_audio_socket(setup_peer):
+    bridge, base, port, signals, _, _, client = setup_peer
+    await invite(client, base, port, call='announce-1', kind='broadcast')
+    async with client.ws_connect(base.replace('http:', 'ws:') + '/api/intercom/audio/announce-1',
+                                  params={'token': token('announce-1')}) as ws:
+        assert await ws.receive_json() == {'type': 'talk', 'on': False}
+        leaving = asyncio.create_task(bridge.end(notify_peer=True))
+        assert await asyncio.wait_for(ws.receive_json(), 2) == {'type': 'end'}
+        await leaving
+    assert signals == []
+    assert bridge.call is None
+
+
+async def test_do_not_disturb_and_a_live_call_skip_announcements(setup_peer, phone_options):
+    bridge, base, port, signals, _, notifications, client = setup_peer
+    phone_options['dnd'] = True
+    refused = await invite(client, base, port, call='quiet', kind='broadcast')
+    assert await refused.json() == {'status': 'dnd'}
+    assert notifications == [] and bridge.call is None and signals == []
+    phone_options['dnd'] = False
+    assert (await (await invite(client, base, port, call='call1')).json())['status'] == 'ringing'
+    busy = await invite(client, base, port, call='during-call', kind='broadcast')
+    assert await busy.json() == {'status': 'busy'}
+    assert bridge.call.call_id == 'call1' and bridge.call.kind == 'call'
+    assert signals == []
+
+
+async def test_unknown_invite_kind_is_rejected(setup_peer):
+    bridge, base, port, _, _, _, client = setup_peer
+    assert (await invite(client, base, port, kind='shout')).status == 400
+    assert bridge.call is None
+
+
+async def test_announcement_without_audio_releases_the_phone(setup_peer):
+    bridge, base, port, signals, _, _, client = setup_peer
+    await invite(client, base, port, call='announce-1', kind='broadcast')
+    await bridge._expire(bridge.call, 0, 'hangup')
+    assert bridge.call is None
+    assert bridge.snapshot()['reason'] == 'The announcement did not connect'
+    assert signals == []
+
+
+async def test_announcement_audio_drop_releases_the_phone(setup_peer, monkeypatch):
+    bridge, base, port, signals, _, _, client = setup_peer
+    await invite(client, base, port, call='announce-1', kind='broadcast')
+
+    async def disconnected(socket, message):
+        raise ConnectionResetError
+
+    monkeypatch.setattr(web.WebSocketResponse, 'send_json', disconnected)
+    async with client.ws_connect(base + '/api/intercom/audio/announce-1', params={'token': token('announce-1')}) as ws:
+        await asyncio.wait_for(ws.receive(), 2)
+    assert bridge.snapshot()['reason'] == 'Audio connection lost'
+    assert signals == []
+    response = await invite(client, base, port, call='next-call')
+    assert (await response.json())['status'] == 'ringing'
+
+
+async def test_announcement_can_be_saved_instead_of_played_live(setup_peer):
+    bridge, base, port, _, events, _, client = setup_peer
+    bridge.play_announcements_live = lambda: False
+    await invite(client, base, port, call='announce-1', kind='broadcast')
+    assert bridge.snapshot()['live'] is False
+    pcm = b'\x01\x00\xff\x7f'
+    async with client.ws_connect(base.replace('http:', 'ws:') + '/api/intercom/audio/announce-1',
+                                  params={'token': token('announce-1')}) as ws:
+        await ws.receive_json()
+        await ws.send_bytes(pcm)
+        for _ in range(100):
+            if bridge.call and bridge.call.recorded:
+                break
+            await asyncio.sleep(.001)
+        await ws.send_json({'type': 'end'})
+        await asyncio.wait_for(ws.receive(), 2)
+    assert not [event for event, _ in events if event.get('type') == 'audio']
+    saved = bridge.snapshot()['announcements']
+    assert len(saved) == 1 and saved[0]['name'] == 'Kitchen'
+    assert bridge.announcement_pcm(saved[0]['id']) == pcm
+    bridge.set_transcript(saved[0]['id'], 'Dinner is ready')
+    assert bridge.snapshot()['announcements'][0]['text'] == 'Dinner is ready'
+
+
+async def test_live_announcement_is_kept_for_replay(setup_peer):
+    bridge, base, port, _, events, _, client = setup_peer
+    await invite(client, base, port, call='announce-1', kind='broadcast')
+    pcm = b'\x01\x00\xff\x7f'
+    async with client.ws_connect(base.replace('http:', 'ws:') + '/api/intercom/audio/announce-1',
+                                  params={'token': token('announce-1')}) as ws:
+        await ws.receive_json()
+        await ws.send_bytes(pcm)
+        for _ in range(100):
+            if any(event.get('type') == 'audio' for event, _ in events):
+                break
+            await asyncio.sleep(.001)
+        await ws.send_json({'type': 'end'})
+        await asyncio.wait_for(ws.receive(), 2)
+    assert any(event.get('type') == 'audio' for event, _ in events)
+    assert bridge.announcement_pcm(bridge.snapshot()['announcements'][0]['id']) == pcm
+
+
+async def test_reply_is_only_for_an_announcement(setup_peer):
+    bridge, base, port, signals, _, _, client = setup_peer
+    await invite(client, base, port)
+    with pytest.raises(ValueError, match='No announcement to reply to'):
+        await bridge.reply(object(), call_id='call1')
+    assert bridge.call.state == 'ringing' and signals == []

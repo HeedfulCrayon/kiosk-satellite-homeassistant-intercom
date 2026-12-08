@@ -15,6 +15,8 @@ from .auth import TokenVerifier, fingerprint, issue
 _LOGGER = logging.getLogger(__name__)
 MAX_PCM = 8192
 MAX_KIOSK_JSON = 16384
+MAX_ANNOUNCEMENT_PCM = 16000 * 2 * 120
+MAX_SAVED_ANNOUNCEMENTS = 5
 LAN_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in
                      ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '169.254.0.0/16'))
 
@@ -67,11 +69,29 @@ class Call:
     send_waiters: int = 0
     outgoing: bool = False
     invite_status: str | None = None
+    # `call` is a two-way conversation. `broadcast` is Announce to all:
+    # the kiosk sends audio and this phone only listens.
+    kind: str = 'call'
+    recorded: bytearray = field(default_factory=bytearray)
+
+
+@dataclass
+class SavedAnnouncement:
+    announcement_id: str
+    caller_id: str
+    name: str
+    pcm: bytes
+    text: str = ''
+
+    @property
+    def seconds(self):
+        return max(1, (len(self.pcm) + 31999) // 32000)
 
 
 class Bridge:
     def __init__(self, key, local_ip, port, virtual_id, display_name, publish, notify, management_url=None,
-                 call_ended=None, tls=False, ssl_context=None, do_not_disturb=None):
+                 call_ended=None, tls=False, ssl_context=None, do_not_disturb=None,
+                 play_announcements_live=None, on_announcement=None):
         self.key = key
         self.tls = tls
         self.ssl_context = ssl_context
@@ -84,6 +104,9 @@ class Bridge:
         self.notify = notify
         self.call_ended = call_ended
         self.do_not_disturb = do_not_disturb or (lambda: False)
+        self.play_announcements_live = play_announcements_live or (lambda: True)
+        self.on_announcement = on_announcement
+        self.saved_announcements = []
         self.management_url = management_url
         self.verifier = TokenVerifier(key)
         self.call = None
@@ -97,8 +120,17 @@ class Bridge:
         c = self.call
         state = {"state": c.state if c else "idle", "caller": c.name if c else "", "call_id": c.call_id if c else "",
                  "reason": self.last_reason if not c else "", "kiosks": self.discovery.snapshot() if self.discovery else []}
+        if c:
+            state["kind"] = c.kind
+            if c.kind == "broadcast":
+                state["caller_id"] = c.caller_id
+                state["live"] = bool(self.play_announcements_live())
         if c and c.state == "calling" and c.invite_status:
             state["invite_status"] = c.invite_status
+        state["announcements"] = [
+            {"id": item.announcement_id, "name": item.name, "seconds": item.seconds, "text": item.text}
+            for item in self.saved_announcements
+        ]
         return state
 
     def _publish_state(self):
@@ -191,7 +223,8 @@ class Bridge:
             sender = caller['id']
             port = caller['port']
             name = caller.get('name', sender)
-            if (body.get('kind') != 'call' or not isinstance(call_id, str) or not 0 < len(call_id) <= 128
+            kind = body.get('kind')
+            if (kind not in {'call', 'broadcast'} or not isinstance(call_id, str) or not 0 < len(call_id) <= 128
                 or not all(ch.isascii() and (ch.isalnum() or ch in '-_') for ch in call_id)
                 or not isinstance(sender, str) or not re.fullmatch(r'[A-Za-z0-9-]{1,48}', sender) or type(port) is not int or not 1 <= port <= 65535
                 or not isinstance(name, str) or len(name) > 128 or type(caller.get('tls', False)) is not bool):
@@ -208,14 +241,18 @@ class Bridge:
             if self.call:
                 return web.json_response({'status': 'busy'})
             self.last_reason = ''
-            c = Call(call_id, sender, request.remote, port, name, 'KPI_DECLINE_' + secrets.token_urlsafe(24))
+            listening = kind == 'broadcast'
+            c = Call(call_id, sender, request.remote, port, name, 'KPI_DECLINE_' + secrets.token_urlsafe(24),
+                     state='listening' if listening else 'ringing', kind=kind)
             c.incoming_budget = AudioBudget()
             c.outgoing_budget = AudioBudget()
             self.call = c
-            c.timer = asyncio.create_task(self._expire(c, 35, 'missed'))
+            # A kiosk gives up on an announcement if audio is not connected
+            # within 10 seconds. A call still rings for 35.
+            c.timer = asyncio.create_task(self._expire(c, 10 if listening else 35, 'hangup' if listening else 'missed'))
             self._publish_state()
             asyncio.create_task(self._notify_safely(c))
-        return web.json_response({'status': 'ringing', 'video': False})
+        return web.json_response({'status': 'listening' if kind == 'broadcast' else 'ringing', 'video': False})
 
     async def _notify_safely(self, c):
         try:
@@ -237,6 +274,10 @@ class Bridge:
                     self.last_reason = 'No answer'
                 elif c.state == 'connecting':
                     self.last_reason = 'Unable to connect audio'
+                elif c.kind == 'broadcast' and c.socket is None:
+                    self.last_reason = 'The announcement did not connect'
+                elif c.kind == 'broadcast':
+                    self.last_reason = 'Announcement ended'
                 await self.end(notify_peer=True, action=action, expected=c)
         except asyncio.CancelledError:
             pass
@@ -379,6 +420,22 @@ class Bridge:
             self._publish_state()
         if self.call_ended and not c.outgoing:
             asyncio.create_task(self._clear_notification_safely(c))
+        if c.kind == 'broadcast':
+            # Announce to all fans one invite out to every kiosk. An HTTP
+            # hangup is the signal that ends that whole announcement, so
+            # leaving it has to be the audio socket's end frame instead.
+            if notify_peer and c.socket is not None:
+                try:
+                    await c.socket.send_json({'type': 'end'})
+                except (ClientError, OSError, ConnectionError, RuntimeError):
+                    _LOGGER.debug('Could not tell the announcing kiosk this phone left')
+            self._keep_announcement(c)
+            if c.socket is not None:
+                try:
+                    await c.socket.close()
+                except (ClientError, OSError, ConnectionError, RuntimeError):
+                    _LOGGER.debug('Announcement audio socket was already closed')
+            return
         if notify_peer:
             await self._send_signal(c, action or ('cancel' if c.outgoing and c.state == 'calling' else
                                                    'decline' if c.state == 'ringing' else 'hangup'))
@@ -389,12 +446,13 @@ class Bridge:
         if self.tls and not request.secure:
             return web.json_response({'status': 'tls'}, status=426)
         c = self.call
+        expected_state = 'listening' if c and c.kind == 'broadcast' else 'connecting'
         if (not self._is_lan(request) or not c or request.remote != c.address or c.call_id != request.match_info['call_id']
-            or c.state != 'connecting' or not self.verifier.verify(request.query.get('token', ''), c.call_id, c.caller_id)):
+            or c.state != expected_state or not self.verifier.verify(request.query.get('token', ''), c.call_id, c.caller_id)):
             raise web.HTTPForbidden()
         ws = web.WebSocketResponse(max_msg_size=MAX_PCM, heartbeat=20)
         await ws.prepare(request)
-        if self.call is not c or c.state != 'connecting':
+        if self.call is not c or c.state != expected_state:
             await ws.close()
             return ws
         await self._relay_audio(c, ws)
@@ -402,7 +460,9 @@ class Bridge:
 
     async def _relay_audio(self, c, ws):
         c.socket = ws
-        c.state = 'in_call'
+        # An announcement stays listen-only. A call becomes a conversation.
+        if c.kind != 'broadcast':
+            c.state = 'in_call'
         c.timer.cancel()
         c.timer = asyncio.create_task(self._expire(c, 600, 'hangup'))
         self._publish_state()
@@ -416,7 +476,10 @@ class Bridge:
                     if not c.incoming_budget.allow(len(msg.data)):
                         _LOGGER.warning('Kiosk exceeded audio rate limit')
                         break
-                    self.publish({'type': 'audio', 'pcm': base64.b64encode(msg.data).decode()}, c.owner)
+                    if c.kind == 'broadcast':
+                        self._record_announcement(c, msg.data)
+                    if c.kind != 'broadcast' or self.play_announcements_live():
+                        self.publish({'type': 'audio', 'pcm': base64.b64encode(msg.data).decode()}, c.owner)
                 elif msg.type == WSMsgType.TEXT and '"end"' in msg.data:
                     break
                 elif msg.type == WSMsgType.ERROR:
@@ -426,9 +489,63 @@ class Bridge:
             connection_lost = True
         finally:
             if self.call is c:
-                if connection_lost:
-                    self.last_reason = 'Audio connection lost'
-                await self.end(notify_peer=connection_lost, expected=c)
+                if c.kind == 'broadcast':
+                    self.last_reason = 'Audio connection lost' if connection_lost else 'Announcement ended'
+                    # The kiosk already finished, or the socket is gone.
+                    # Closing it is enough; an HTTP hangup would stop every listener.
+                    await self.end(notify_peer=False, expected=c)
+                else:
+                    if connection_lost:
+                        self.last_reason = 'Audio connection lost'
+                    await self.end(notify_peer=connection_lost, expected=c)
+
+    def _record_announcement(self, call, pcm):
+        room = MAX_ANNOUNCEMENT_PCM - len(call.recorded)
+        if room > 0:
+            call.recorded.extend(pcm[:room])
+
+    def _keep_announcement(self, call):
+        if not call.recorded:
+            return None
+        saved = SavedAnnouncement(secrets.token_urlsafe(9), call.caller_id, call.name, bytes(call.recorded))
+        self.saved_announcements.append(saved)
+        while len(self.saved_announcements) > MAX_SAVED_ANNOUNCEMENTS:
+            self.saved_announcements.pop(0)
+        self._publish_state()
+        if self.on_announcement:
+            asyncio.create_task(self._deliver_announcement(saved))
+        return saved
+
+    async def _deliver_announcement(self, saved):
+        try:
+            await self.on_announcement(saved)
+        except Exception:
+            _LOGGER.exception('Failed to deliver a saved announcement')
+
+    def announcement_pcm(self, announcement_id):
+        for item in self.saved_announcements:
+            if item.announcement_id == announcement_id:
+                return item.pcm
+        return None
+
+    def set_transcript(self, announcement_id, text):
+        for item in self.saved_announcements:
+            if item.announcement_id == announcement_id:
+                item.text = text
+                self._publish_state()
+                return item
+        return None
+
+    async def reply(self, owner, call_id=None, *, still_subscribed=None):
+        """Leave an announcement and call the kiosk that sent it."""
+        c = self.call
+        if c is None or c.kind != 'broadcast' or (call_id is not None and c.call_id != call_id):
+            raise ValueError('No announcement to reply to')
+        kiosk_id = c.caller_id
+        await self.end(notify_peer=True, expected=c)
+        if self.call is not None:
+            raise ValueError('No announcement to reply to')
+        await self.place_call(owner, kiosk_id, still_subscribed=still_subscribed)
 
     async def send_pcm(self, owner, data, segment=0):
         c = self.call

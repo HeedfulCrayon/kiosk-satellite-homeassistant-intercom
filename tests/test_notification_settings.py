@@ -5,9 +5,11 @@ from unittest.mock import Mock
 import pytest
 from homeassistant.exceptions import HomeAssistantError
 
-from custom_components.kiosk_phone_intercom.notification_settings import notification_data
+from custom_components.kiosk_phone_intercom.notification_settings import (
+    notification_data, notification_text, saved_announcement_notification)
 from custom_components.kiosk_phone_intercom.text import NotificationText
-from custom_components.kiosk_phone_intercom.switch import DoNotDisturbSwitch, PersistentNotificationSwitch
+from custom_components.kiosk_phone_intercom.switch import (
+    DoNotDisturbSwitch, PersistentNotificationSwitch, PlayAnnouncementsLiveSwitch)
 
 
 def entry(identifier):
@@ -31,12 +33,14 @@ async def test_settings_are_independent_and_used_for_future_notifications():
     await channel.async_set_value(' Intercom ')
     await vibration.async_set_value('0, 500, 200, 500')
     await persistent.async_turn_on()
-    call = SimpleNamespace(action='unique-action')
+    call = SimpleNamespace(action='unique-action', name='Kitchen')
     data = notification_data(first, call)
     assert data['channel'] == 'Intercom'
     assert data['vibrationPattern'] == '0, 500, 200, 500'
     assert data['persistent'] is True and data['sticky'] is True
     assert data['actions'][1]['action'] == 'unique-action'
+    assert data['actions'][1]['title'] == 'Decline'
+    assert notification_text(call) == ('Intercom call', 'Kitchen is calling')
     assert not {'channel', 'vibrationPattern', 'sticky', 'persistent'} & notification_data(second, call).keys()
     assert notification_data(second, call)['tag'] != data['tag']
     assert notification_data(first, SimpleNamespace(action='another'))['tag'] != data['tag']
@@ -44,6 +48,34 @@ async def test_settings_are_independent_and_used_for_future_notifications():
     await persistent.async_turn_off()
     assert 'channel' not in notification_data(first, call)
     assert 'persistent' not in notification_data(first, call)
+
+
+def test_saved_announcement_notification_uses_text_when_whisper_has_some():
+    phone = entry('phone')
+    title, message, data = saved_announcement_notification(phone, 'Kitchen', 'ann-1')
+    assert (title, message) == ('Intercom announcement', 'Kitchen made an announcement')
+    assert data['actions'] == [{'action': 'URI', 'title': 'Open', 'uri': '/phone/view'}]
+    title, message, _ = saved_announcement_notification(phone, 'Kitchen', 'ann-1', 'Dinner is ready')
+    assert (title, message) == ('Announcement from Kitchen', 'Dinner is ready')
+
+
+async def test_live_announcements_default_on_and_can_be_turned_off():
+    phone = entry('phone')
+    switch = PlayAnnouncementsLiveSwitch(phone)
+    attach(switch)
+    assert switch.is_on is True
+    await switch.async_turn_off()
+    assert switch.is_on is False
+    await switch.async_turn_on()
+    assert phone.options['play_announcements_live'] is True
+
+
+def test_announcement_notification_is_not_described_as_a_call():
+    call = SimpleNamespace(action='unique-action', kind='broadcast', name='Kitchen')
+    assert notification_text(call) == ('Intercom announcement', 'Kitchen is announcing')
+    data = notification_data(entry('phone'), call)
+    assert data['actions'][1]['title'] == 'Dismiss'
+    assert data['actions'][1]['action'] == 'unique-action'
 
 
 async def test_invalid_vibration_does_not_replace_saved_value():

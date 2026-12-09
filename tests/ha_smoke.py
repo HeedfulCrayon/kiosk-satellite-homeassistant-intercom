@@ -76,7 +76,24 @@ async def main():
         hass.states.async_set(stt_entity, 'idle')
         info = {'network':'test-network', 'key':KEY,
                 'notify_entity':'notify.test_phone', 'port':bridge_port,
-                'display_name':'Test Phone', 'user_id':user.id, 'stt_entity':stt_entity}
+                'display_name':'Test Phone', 'user_id':user.id}
+        flow_url = f'http://127.0.0.1:{ha_port}/api/config/config_entries/flow'
+
+        async def open_reconfigure(admin, entry):
+            async with admin.post(flow_url, json={'handler':'kiosk_phone_intercom', 'entry_id':entry.entry_id}) as response:
+                form = await response.json()
+                assert response.status == 200 and form['type'] == 'form' and form['step_id'] == 'reconfigure', form
+                return form
+
+        async def submit_reconfigure(admin, form, data, *, error=None):
+            async with admin.post(f'{flow_url}/{form["flow_id"]}', json=data) as response:
+                result = await response.json()
+                assert response.status == 200, result
+                if error:
+                    assert result['type'] == 'form' and result['errors'] == {'stt_entity': error}, result
+                    return result
+                assert result['type'] == 'abort' and result['reason'] == 'reconfigure_successful', result
+            await hass.async_block_till_done()
         # The real UI uses this REST endpoint; its flow context does not include a user_id.
         async with ClientSession(headers={'Authorization': 'Bearer '+access}) as admin:
             # An unrelated existing dashboard must never be overwritten.
@@ -128,6 +145,14 @@ async def main():
         registry = er.async_get(hass)
         def setting_id(domain, key):
             return registry.async_get_entity_id(domain, 'kiosk_phone_intercom', f'{entry.entry_id}_{key}')
+        assert not setting_id('switch', 'transcribe_announcements')
+        async with ClientSession(headers={'Authorization': 'Bearer '+access}) as admin:
+            form = await open_reconfigure(admin, entry)
+            form = await submit_reconfigure(admin, form, {'network':'test-network', 'stt_entity':'stt.missing'}, error='invalid_stt')
+            await submit_reconfigure(admin, form, {'network':'test-network', 'stt_entity':stt_entity})
+        assert entry.data['stt_entity'] == stt_entity and entry.state.value == 'loaded'
+        transcription_switch = setting_id('switch', 'transcribe_announcements')
+        assert transcription_switch and hass.states.get(transcription_switch).state == 'off'
         channel_id = setting_id('text', 'notification_channel')
         vibration_id = setting_id('text', 'notification_vibration')
         persistent_id = setting_id('switch', 'notification_persistent')
@@ -378,17 +403,21 @@ async def main():
             assert hass.states.get(persistent_id).state == 'on'
             assert hass.states.get(dnd_id).state == 'on'
             assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
-            # Reconfigure the network through Home Assistant without replacing the entry.
+            # Change and clear the provider through the same Home Assistant form.
+            next_entity = 'stt.next_intercom_test'
+            hass.states.async_set(next_entity, 'idle')
             async with ClientSession(headers={'Authorization': 'Bearer '+access}) as admin:
-                async with admin.post(f'http://127.0.0.1:{ha_port}/api/config/config_entries/flow',
-                                      json={'handler':'kiosk_phone_intercom', 'entry_id':entry.entry_id}) as response:
-                    reconfigure = await response.json()
-                    assert reconfigure['type'] == 'form' and reconfigure['step_id'] == 'reconfigure', reconfigure
-                async with admin.post(f'http://127.0.0.1:{ha_port}/api/config/config_entries/flow/{reconfigure["flow_id"]}',
-                                      json={'network':'other-network'}) as response:
-                    result = await response.json()
-                    assert result['type'] == 'abort' and result['reason'] == 'reconfigure_successful', result
-            await hass.async_block_till_done()
+                form = await open_reconfigure(admin, entry)
+                stt_field = next(field for field in form['data_schema'] if field['name'] == 'stt_entity')
+                assert stt_field.get('description', {}).get('suggested_value') == stt_entity, stt_field
+                await submit_reconfigure(admin, form, {'network':'other-network', 'stt_entity':next_entity})
+                assert entry.data['stt_entity'] == next_entity
+                form = await open_reconfigure(admin, entry)
+                # The UI omits the optional field when the entity picker is cleared.
+                await submit_reconfigure(admin, form, {'network':'other-network'})
+            assert entry.data['stt_entity'] == ''
+            switch_state = hass.states.get(transcription_switch)
+            assert switch_state is None or switch_state.state == 'unavailable', switch_state
             assert entry.data['network'] == 'other-network' and entry.data['key'] == KEY
             assert entry.state.value == 'loaded'
             # Simulate updating a 0.1.x entry in place. Existing peer fields are

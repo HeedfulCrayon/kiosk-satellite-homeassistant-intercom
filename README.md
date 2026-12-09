@@ -70,7 +70,9 @@ Open the phone's device in **Settings → Devices & services** and turn on **Do 
 
 Turn off the phone's **Play announcements live** switch to get a notification without playing the audio live. Whether or not live playback is on, the Phone Intercom card keeps the last five recordings under **Saved announcements**, each with a **Play** button. They remain until that phone integration reloads.
 
-To transcribe announcements, select a speech-to-text entity (such as Whisper) in the phone's integration setup or reconfigure it later. Then turn on the phone's **Transcribe announcements** switch (off by default). When transcription succeeds, the text appears below that recording's **Play** button and is included in the notification. You can play the recording without waiting for a transcript, even if transcription is disabled or fails.
+To transcribe announcements, select a **Speech-to-text entity** (such as Whisper) during setup. To add, change, or clear it later, go to **Settings → Devices & services → Kiosk Satellite HomeAssistant Intercom**, open the phone entry's **⋮** menu, and choose **Reconfigure**. Saving a change reloads that phone and clears its saved recordings.
+
+On the phone's device page, turn on **Transcribe announcements** (off by default). When transcription succeeds, the text appears below that recording's **Play** button and is included in the notification. You can play the recording without waiting for a transcript, even if transcription is disabled or fails.
 
 A phone that is already in a call or listening to an announcement answers Busy, so the kiosk skips it and keeps talking to everyone else. Do not disturb answers Do not disturb. The phone tells the kiosk it is done on the audio connection. It does not send the call hang-up that would stop the announcement for the other kiosks.
 

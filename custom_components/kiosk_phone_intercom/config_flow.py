@@ -82,12 +82,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         elif user_input is not None:
             if user_input.get('network') not in networks:
                 errors['base'] = 'invalid_network'
-            stt = accepted_stt_entity(self.hass, user_input.get(STT_ENTITY) or '') if STT_ENTITY in user_input else ''
+            stt = accepted_stt_entity(self.hass, user_input.get(STT_ENTITY))
             if stt is None:
                 errors[STT_ENTITY] = 'invalid_stt'
             if not errors:
                 updates = {'network': user_input['network']}
-                if STT_ENTITY in user_input:
+                # Home Assistant omits an optional entity picker when it is cleared.
+                if stt or STT_ENTITY in entry.data:
                     updates[STT_ENTITY] = stt
                 return self.async_update_reload_and_abort(entry, data_updates=updates)
         field = vol.Required('network', default=entry.data['network']) if entry.data.get('network') in networks else vol.Required('network')

@@ -33,8 +33,9 @@ def saved_announcement_notification(entry, name, announcement_id, text='', trans
     translations = translations or {}
     path = entry.data.get('dashboard_path', '/lovelace/intercom')
     if text:
+        # Companion App interprets some exact message bodies as commands.
         title = translations.get('announcement_transcript_title', 'Announcement from {caller}').format(caller=name)
-        message = text
+        message = translations.get('announcement_transcript_message', 'Transcript: {transcript}').format(transcript=text)
     else:
         title = translations.get('announcement_title', 'Intercom announcement')
         message = translations.get('announcement_saved_message', '{caller} made an announcement').format(caller=name)

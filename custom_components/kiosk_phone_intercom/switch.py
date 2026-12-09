@@ -3,15 +3,13 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 
-from .const import DO_NOT_DISTURB, DOMAIN, PLAY_ANNOUNCEMENTS_LIVE, STT_ENTITY, TRANSCRIBE_ANNOUNCEMENTS
+from .const import DO_NOT_DISTURB, DOMAIN, PLAY_ANNOUNCEMENTS_LIVE
 from .notification_settings import STICKY, device_info, save_option
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
     entities = [DoNotDisturbSwitch(entry), PersistentNotificationSwitch(entry),
                 IntercomEncryptionSwitch(entry), PlayAnnouncementsLiveSwitch(entry)]
-    if entry.data.get(STT_ENTITY):
-        entities.append(TranscribeAnnouncementsSwitch(entry))
     async_add_entities(entities)
 
 
@@ -32,11 +30,13 @@ class _PhoneOptionSwitch(SwitchEntity):
         return self.entry.options.get(self.option, False)
 
     async def async_turn_on(self, **kwargs):
-        save_option(self.hass, self.entry, self.option, True)
-        self.async_write_ha_state()
+        self._set_option(True)
 
     async def async_turn_off(self, **kwargs):
-        save_option(self.hass, self.entry, self.option, False)
+        self._set_option(False)
+
+    def _set_option(self, enabled):
+        save_option(self.hass, self.entry, self.option, enabled)
         self.async_write_ha_state()
 
 
@@ -59,13 +59,12 @@ class PlayAnnouncementsLiveSwitch(_PhoneOptionSwitch):
     def is_on(self):
         return self.entry.options.get(self.option, True)
 
+    def _set_option(self, enabled):
+        super()._set_option(enabled)
+        active = self.hass.data.get(DOMAIN, {}).get('entries', {}).get(self.entry.entry_id)
+        if active:
+            active['bridge']._publish_state()
 
-class TranscribeAnnouncementsSwitch(_PhoneOptionSwitch):
-    """Send a saved announcement through Whisper and notify with the text."""
-
-    option = TRANSCRIBE_ANNOUNCEMENTS
-    _attr_translation_key = TRANSCRIBE_ANNOUNCEMENTS
-    _attr_icon = 'mdi:text'
 
 
 class PersistentNotificationSwitch(_PhoneOptionSwitch):

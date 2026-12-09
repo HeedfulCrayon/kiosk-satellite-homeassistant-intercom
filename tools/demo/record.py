@@ -134,6 +134,23 @@ def verify_audio_windows(movie, windows):
             raise DemoError(f'No audible {name} announcement in the recording ({start:g}–{end:g} s).')
 
 
+def demo_environment(run):
+    # The demo integration runs as local code. Inherit only the settings
+    # needed to find runtimes, not tokens, agents, or host service settings.
+    runtime_keys = (
+        'PATH', 'LD_LIBRARY_PATH', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TMPDIR',
+        'DEMO_XVFB_FONT_PATH', 'ESPEAK_DATA_PATH',
+    )
+    env = {key: os.environ[key] for key in runtime_keys if key in os.environ}
+    browser_path = os.environ.get('PLAYWRIGHT_BROWSERS_PATH')
+    if not browser_path:
+        cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
+        browser_path = str(cache / 'ms-playwright')
+    if browser_path != '0':  # Playwright uses 0 for package-local browsers.
+        browser_path = str(Path(browser_path).absolute())
+    return dict(env, HOME=str(run), UV_OFFLINE='true', PLAYWRIGHT_BROWSERS_PATH=browser_path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkout', type=Path, default=Path.cwd(), help='local Git worktree to demo (default: cwd)')
@@ -153,7 +170,7 @@ def main():
         archive = run / 'integration.zip'
         print(f'Revision: {revision}\nScenario: {options.scenario}\nRun: {run}', flush=True)
         build_archive(checkout, revision, archive)
-        env = dict(os.environ, UV_OFFLINE='true')
+        env = demo_environment(run)
         subprocess.run([
             'unshare', '--user', '--map-root-user', '--net', '--', 'sh', '-ec', PRIVATE_LAN, 'intercom-demo',
             sys.executable, '-u', TOOLS / 'run_demo.py', run, archive, options.scenario, revision,

@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -61,6 +62,40 @@ class RecorderTests(unittest.TestCase):
         root, revision = resolve_checkout(self.repo)
         with self.assertRaisesRegex(DemoError, 'regular.*file'):
             build_archive(root, revision, self.root / 'build.zip')
+
+    def test_demo_child_receives_only_runtime_environment(self):
+        child_home = self.root / 'fixture home'
+        cache = child_home / 'browser cache'
+        launch_env = {
+            'HOME': str(child_home), 'XDG_CACHE_HOME': str(cache), 'PATH': '/tools/bin:/usr/bin',
+            'DEMO_XVFB_FONT_PATH': '/demo/fonts', 'GITHUB_TOKEN': 'fixture-token',
+            'AWS_SECRET_ACCESS_KEY': 'fixture-secret', 'OPENAI_API_KEY': 'fixture-key',
+            'SSH_AUTH_SOCK': '/fixture/agent.sock', 'UNRELATED_SETTING': 'fixture-value',
+        }
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            patch.dict(os.environ, launch_env, clear=True),
+            patch.object(sys, 'argv', [str(SCRIPT), '--checkout', str(self.repo),
+                                       '--output-dir', str(self.root / 'runs')]),
+            patch.object(record, 'check_prerequisites'),
+            patch.object(record, 'build_archive'),
+            patch.object(record, 'resolve_checkout', return_value=(self.repo, 'a' * 40)),
+            patch.object(record.subprocess, 'run') as launch,
+        ):
+            def finish_capture(args, *, cwd, **kwargs):
+                (cwd / 'capture.mp4').touch()
+                return subprocess.CompletedProcess(args, 0)
+
+            launch.side_effect = finish_capture
+            with patch.object(record, 'verify_video'):
+                record.main()
+        launch.assert_called_once()
+        args, kwargs = launch.call_args
+        self.assertEqual(args[0][0], 'unshare')
+        self.assertEqual(kwargs['env'], {
+            'HOME': str(kwargs['cwd']), 'PATH': '/tools/bin:/usr/bin', 'UV_OFFLINE': 'true',
+            'DEMO_XVFB_FONT_PATH': '/demo/fonts', 'PLAYWRIGHT_BROWSERS_PATH': str(cache / 'ms-playwright'),
+        })
 
     def test_unknown_scenario_fails_without_starting_a_demo(self):
         result = subprocess.run([sys.executable, SCRIPT, '--scenario', 'does-not-exist'], text=True, capture_output=True)

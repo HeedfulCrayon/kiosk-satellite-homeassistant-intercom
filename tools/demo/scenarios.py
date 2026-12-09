@@ -1,6 +1,7 @@
 """UI flows that run after generic install, registration, and setup."""
 import asyncio
 import json
+import re
 import subprocess
 import time
 
@@ -52,10 +53,10 @@ async def announcements(page, instance, entry, dash, card, mark_audio):
     switch = reg.async_get(switch_id)
     assert switch is not None and switch.device_id and instance.hass.states.get(switch_id).state == 'on'
     await page.goto(HA + '/config/devices/device/' + switch.device_id, wait_until='domcontentloaded')
-    label = page.get_by_text('Play announcements live', exact=True)
-    await expect(label.first).to_be_visible()
-    await caption(page, '3. On the phone’s device page, turn off Play announcements live', 2.0)
-    control = page.get_by_label('Toggle Demo Phone Play announcements live', exact=True)
+    # Older revisions used a different label for this same switch.
+    control = page.get_by_role('switch', name=re.compile(r'^Toggle Demo Phone (Audible announcements|Play announcements live)$'))
+    await expect(control).to_be_visible()
+    await caption(page, '3. On the phone’s device page, turn off live announcement audio', 2.0)
     box = await control.bounding_box()
     assert box
     await page.mouse.click(box['x'] + box['width']/2, box['y'] + box['height']/2)

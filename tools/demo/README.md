@@ -9,7 +9,7 @@ Use Linux with Python 3.14.2 or newer in the 3.14 series, Git, `ip`/`unshare`, X
 For example, on Debian 13, install the system tools with:
 
 ```sh
-sudo apt install git build-essential iproute2 xvfb xauth xfonts-base ffmpeg pulseaudio pulseaudio-utils espeak-ng libturbojpeg0
+sudo apt install git build-essential iproute2 xvfb xauth x11-utils xfonts-base ffmpeg pulseaudio pulseaudio-utils espeak-ng libturbojpeg0
 ```
 
 From the repository root:
@@ -36,7 +36,9 @@ python tools/demo/record.py --checkout ../pr-worktree --scenario announcements
 
 The recorder packages only the tracked integration files at the selected `HEAD`, rejects tracked integration edits, and prints the exact commit and verified MP4 path. The video and diagnostic logs go in a unique directory inside `.demo-runs/` by default; override with `--output-dir` if needed. On exit the recorder stops Home Assistant, Chromium, Xvfb, and its private audio server, and removes the temporary Home Assistant config. For failures, check the console, `xvfb.log`, `pulseaudio.log`, `ffmpeg.log`, and `screen.png` if present. If Xvfb is installed outside the normal system paths, `DEMO_XVFB_FONT_PATH` can point it at the X11 font directory.
 
-**Only run trusted revisions locally.** The network namespace prevents the demo from contacting your LAN or Internet; it is not a filesystem sandbox. Use a disposable machine or VM for untrusted PR code. Do not point the recorder at a live Home Assistant installation.
+The demo child starts with a fresh `HOME`, offline dependency loading, and only the environment settings needed to find runtimes and tools. It does not inherit API tokens, cloud credentials, or agent sockets.
+
+**Only run trusted revisions locally.** The network namespace prevents the demo from contacting your LAN or Internet; neither it nor the filtered environment blocks access to host files. Use a disposable machine or VM for untrusted PR code. Do not point the recorder at a live Home Assistant installation.
 
 Review the MP4 and attach it to the PR comment with the tested commit and scenario. Keep attachments under GitHub Free's 10 MB video limit. Share the recording, not the full run directory.
 

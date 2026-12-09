@@ -299,3 +299,34 @@ async def test_leaving_card_during_identity_check_prevents_invite(outgoing_env, 
         await ws_call.__wrapped__(hass, connection, {**command, 'id': 4})
         assert peer['invite'] is not None
         connection.send_result.assert_called_with(4)
+
+
+async def test_reply_to_announcement_calls_the_kiosk_back(outgoing_env):
+    bridge, _, peer, _, client, _, actions, _ = outgoing_env
+    notes = []
+
+    async def notify(call):
+        notes.append(call.call_id)
+
+    bridge.notify = notify
+    signed = issue(KEY, 'announce-1', 'living-room', secrets.token_urlsafe(8))
+    response = await client.post(
+        f'http://127.0.0.1:{bridge.port}/api/intercom/call',
+        json={'call': 'announce-1', 'kind': 'broadcast',
+              'from': {'id': 'living-room', 'name': 'Living Room', 'port': peer['port']}},
+        headers={'Authorization': 'Bearer ' + signed})
+    assert response.status == 200 and await response.json() == {'status': 'listening', 'video': False}
+    owner = object()
+    audio = issue(KEY, 'announce-1', 'living-room', secrets.token_urlsafe(8))
+    async with client.ws_connect(f'ws://127.0.0.1:{bridge.port}/api/intercom/audio/announce-1',
+                                  params={'token': audio}) as ws:
+        assert await ws.receive_json() == {'type': 'talk', 'on': False}
+        calling = asyncio.create_task(bridge.reply(owner, call_id='announce-1'))
+        assert await asyncio.wait_for(ws.receive_json(), 2) == {'type': 'end'}
+        await calling
+    assert actions == []
+    assert peer['invite']['kind'] == 'call'
+    assert peer['invite']['from']['id'] == 'phone-test'
+    assert bridge.snapshot()['state'] == 'calling'
+    assert bridge.call.owner is owner
+    assert notes == ['announce-1']

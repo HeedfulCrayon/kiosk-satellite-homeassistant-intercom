@@ -6,7 +6,7 @@ const { JSDOM } = require('jsdom');
   const dom = new JSDOM('<!doctype html><html><body></body></html>', {url:'https://ha.example/',runScripts:'outside-only'});
   const w = dom.window;
   Object.defineProperty(w, 'isSecureContext', {value:true});
-  let stopped = false, captured, delivered, stoppedContext = false;
+  let stopped = false, captured, delivered, stoppedContext = false, playbacks = 0;
   const track = {stop: () => {stopped = true;}};
   Object.defineProperty(w.navigator, 'mediaDevices', {value:{getUserMedia: async () => ({getTracks:()=>[track]})}});
   class FakeAudioContext {
@@ -16,7 +16,7 @@ const { JSDOM } = require('jsdom');
     createScriptProcessor(){captured={connect(){},disconnect(){}};return captured;}
     createGain(){return {gain:{value:1},connect(){},disconnect(){}};}
     createBuffer(channels,n,rate){return {duration:n/rate,getChannelData:()=>new Float32Array(n)};}
-    createBufferSource(){return {connect(){},start(t){delivered=t;}};}
+    createBufferSource(){return {connect(){},start(t){delivered=t; playbacks++;}};}
   }
   w.AudioContext = FakeAudioContext;
   // Exercise the card even if the script is decoded using a legacy charset.
@@ -133,6 +133,63 @@ const { JSDOM } = require('jsdom');
   assert.equal(messages.at(-1).call_id, 'outgoing');
   onEvent({type:'state',state:'idle',caller:'',reason:'Call declined'});
   assert.match(card.shadowRoot.textContent,/Call declined/);
+
+  let micAsks = 0;
+  const askMicrophone = w.navigator.mediaDevices.getUserMedia;
+  w.navigator.mediaDevices.getUserMedia = async () => { micAsks++; return askMicrophone(); };
+  const heard = playbacks;
+  onEvent({type:'state', state:'listening', caller:'Kitchen', call_id:'announcement', kind:'broadcast', caller_id:'kitchen'});
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(micAsks, 0, 'an announcement does not open the microphone');
+  assert.match(card.shadowRoot.textContent, /Kitchen is announcing/);
+  assert.equal(card.shadowRoot.querySelector('.call-label').textContent, 'Announcement');
+  assert.match(card.shadowRoot.textContent, /Your microphone stays off/);
+  assert.deepEqual([...card.shadowRoot.querySelectorAll('.buttons button')].map(b => b.textContent), ['Dismiss', 'Reply']);
+  onEvent({type:'audio', pcm:Buffer.from([0, 0, 0, 0]).toString('base64')});
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(playbacks, heard + 1, 'announcement audio plays through the page');
+  let hidden = false;
+  Object.defineProperty(w.document, 'hidden', {configurable:true, get:() => hidden});
+  hidden = true;
+  card._onVisibility();
+  assert.equal(messages.filter(x => x.action === 'hangup' && x.call_id === 'announcement').length, 0, 'hiding the page leaves the announcement up');
+  const dismiss = [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Dismiss');
+  await dismiss.onclick();
+  assert.equal(messages.at(-1).action, 'hangup');
+  assert.equal(messages.at(-1).call_id, 'announcement');
+  onEvent({type:'state', state:'idle', caller:'', reason:'Announcement ended'});
+  assert.match(card.shadowRoot.textContent, /Announcement ended/);
+
+  onEvent({type:'state', state:'listening', caller:'Kitchen', call_id:'announcement-2', kind:'broadcast', caller_id:'kitchen'});
+  await new Promise(r => setTimeout(r, 0));
+  const previousCall = hass.callWS;
+  hass.callWS = async msg => {
+    messages.push(msg);
+    if (msg.action === 'reply') {
+      onEvent({type:'state', state:'idle', caller:'', call_id:''});
+      onEvent({type:'state', state:'calling', caller:'Kitchen', call_id:'callback', kind:'call'});
+    }
+  };
+  const reply = [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Reply');
+  await reply.onclick();
+  hass.callWS = previousCall;
+  assert.equal(micAsks, 1, 'calling back asks for the microphone');
+  assert.equal(messages.at(-1).action, 'reply');
+  assert.equal(messages.at(-1).call_id, 'announcement-2');
+  assert.ok(card._audio, 'the callback keeps the microphone opened for the outgoing call');
+  assert.match(card.shadowRoot.textContent, /Calling Kitchen/);
+  hass.callWS = async message => {
+    assert.equal(message.type, 'kiosk_phone_intercom/announcement');
+    assert.equal(message.announcement_id, 'saved-1');
+    return {pcm: Buffer.from([1, 0, 255, 127]).toString('base64')};
+  };
+  onEvent({type:'state', state:'idle', caller:'', call_id:'', kiosks:[{id:'k1', name:'Kitchen', status:'ready'}], announcements:[{id:'saved-1', name:'Kitchen', seconds:1, text:'Dinner is ready'}]});
+  assert.match(card.shadowRoot.textContent, /Saved announcements/);
+  assert.match(card.shadowRoot.textContent, /Dinner is ready/);
+  const savedHeard = playbacks;
+  await card.shadowRoot.querySelector('.saved button').onclick();
+  assert.equal(playbacks, savedHeard + 1, 'playing a saved announcement plays its audio');
+  hass.callWS = previousCall;
   dom.window.close();
-  console.log('Card simulation passed: roster, outgoing call, PTT hold/release/cancel/keyboard, hands-free and cleanup');
+  console.log('Card simulation passed: roster, outgoing call, PTT hold/release/cancel/keyboard, hands-free, announcements and cleanup');
 })().catch(e=>{console.error(e);process.exitCode=1;});

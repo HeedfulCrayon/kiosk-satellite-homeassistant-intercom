@@ -3,7 +3,7 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.helpers import selector
 from homeassistant.exceptions import HomeAssistantError
-from .const import DOMAIN
+from .const import DOMAIN, STT_ENTITY
 from .network import async_available_networks
 from .notifications import mobile_notify_target
 
@@ -39,10 +39,16 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors['base'] = 'invalid_network'
             if user_input['port'] in used_ports:
                 errors['port'] = 'port_in_use'
+            stt = accepted_stt_entity(self.hass, user_input.get(STT_ENTITY) or '')
+            if stt is None:
+                errors[STT_ENTITY] = 'invalid_stt'
             if not errors:
-                return self.async_create_entry(title=user_input['display_name'],
-                                               data={**user_input, 'notify_entity': notify_target[0],
-                                                     'network': selected or next(iter(networks))})
+                data = {**user_input, 'notify_entity': notify_target[0],
+                        'network': selected or next(iter(networks))}
+                data.pop(STT_ENTITY, None)
+                if stt:
+                    data[STT_ENTITY] = stt
+                return self.async_create_entry(title=user_input['display_name'], data=data)
         fields = {
             vol.Required('user_id'): selector.SelectSelector(selector.SelectSelectorConfig(
                 options=[{'value': user.id, 'label': f'{user.name} ({user.id[:8]})'} for user in users],
@@ -52,6 +58,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 filter={'domain': 'notify', 'integration': 'mobile_app'})),
             vol.Required('port', default=default_port): vol.All(vol.Coerce(int), vol.Range(min=1024, max=65535)),
             vol.Required('display_name', default='My phone'): vol.All(str, vol.Length(min=1, max=50)),
+            vol.Optional(STT_ENTITY): _stt_selector(),
         }
         if len(networks) > 1:
             fields[vol.Required('network')] = self._network_selector(networks)
@@ -75,8 +82,32 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         elif user_input is not None:
             if user_input.get('network') not in networks:
                 errors['base'] = 'invalid_network'
-            else:
-                return self.async_update_reload_and_abort(entry, data_updates={'network': user_input['network']})
+            stt = accepted_stt_entity(self.hass, user_input.get(STT_ENTITY) or '') if STT_ENTITY in user_input else ''
+            if stt is None:
+                errors[STT_ENTITY] = 'invalid_stt'
+            if not errors:
+                updates = {'network': user_input['network']}
+                if STT_ENTITY in user_input:
+                    updates[STT_ENTITY] = stt
+                return self.async_update_reload_and_abort(entry, data_updates=updates)
         field = vol.Required('network', default=entry.data['network']) if entry.data.get('network') in networks else vol.Required('network')
+        stt_field = vol.Optional(STT_ENTITY, description={'suggested_value': entry.data.get(STT_ENTITY, '')})
         return self.async_show_form(step_id='reconfigure', errors=errors,
-                                    data_schema=vol.Schema({field: self._network_selector(networks)}))
+                                    data_schema=vol.Schema({field: self._network_selector(networks),
+                                                            stt_field: _stt_selector()}))
+
+
+def _stt_selector():
+    return selector.EntitySelector(selector.EntitySelectorConfig(domain='stt'))
+
+
+def accepted_stt_entity(hass, entity_id):
+    """Return a speech-to-text entity id, '' when unset, or None when it is not one."""
+    if not entity_id:
+        return ''
+    if not isinstance(entity_id, str) or not entity_id.startswith('stt.'):
+        return None
+    states = getattr(hass, 'states', None)
+    if states is not None and states.get(entity_id) is None:
+        return None
+    return entity_id

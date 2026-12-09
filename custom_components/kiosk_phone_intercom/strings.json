@@ -10,21 +10,23 @@
     "step": {
       "user": {
         "title": "Kiosk Satellite HomeAssistant Intercom",
-        "description": "Select the Home Assistant user and enter the shared intercom key. If multiple networks are enabled, choose the one your kiosks can reach.",
+        "description": "Select the Home Assistant user and enter the shared intercom key. If multiple networks are enabled, choose the one your kiosks can reach. Whisper speech-to-text is optional.",
         "data": {
           "key": "Shared intercom key",
           "port": "LAN listener port",
           "display_name": "Name shown on kiosk",
           "user_id": "Authorized Home Assistant user",
           "network": "Network for kiosk connections",
-          "notify_entity": "Companion app notification entity"
+          "notify_entity": "Companion app notification entity",
+          "stt_entity": "Whisper speech-to-text"
         }
       },
       "reconfigure": {
         "title": "Choose network",
         "description": "Select the Home Assistant network your kiosks can reach.",
         "data": {
-          "network": "Network for kiosk connections"
+          "network": "Network for kiosk connections",
+          "stt_entity": "Whisper speech-to-text"
         }
       }
     },
@@ -34,7 +36,8 @@
       "invalid_user": "Choose an active Home Assistant user.",
       "port_in_use": "Another phone is already using this port.",
       "network_unavailable": "No enabled LAN IPv4 network is available. Check Home Assistant network settings and try again.",
-      "invalid_network": "Select an available network."
+      "invalid_network": "Select an available network.",
+      "invalid_stt": "Select a speech-to-text entity, or leave Whisper empty."
     }
   }
 }

@@ -100,7 +100,7 @@ class KioskPhoneManagement extends HTMLElement {
     const d = this._data;
     root.querySelector('.dot').classList.add('online');
     root.querySelector('.current').textContent = d.name || 'Phone';
-    const states = {idle:'Ready', ringing:'Incoming call', calling:'Calling', connecting:'Connecting', in_call:'In a call'};
+    const states = {idle:'Ready', ringing:'Incoming call', calling:'Calling', connecting:'Connecting', in_call:'In a call', listening:'Announcement'};
     root.querySelector('.call-state').textContent = states[d.state] || 'Unavailable';
     const kiosks = Array.isArray(d.kiosks) ? d.kiosks : [];
     root.querySelector('.count').textContent = `${kiosks.length} discovered`;

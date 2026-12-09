@@ -9,6 +9,12 @@
       },
       "intercom_tls": {
         "name": "Chiffrer les communications interphone"
+      },
+      "play_announcements_live": {
+        "name": "Écouter les annonces en direct"
+      },
+      "transcribe_announcements": {
+        "name": "Transcrire les annonces"
       }
     },
     "text": {
@@ -24,21 +30,23 @@
     "step": {
       "user": {
         "title": "Kiosk Satellite HomeAssistant Intercom",
-        "description": "Sélectionnez l’utilisateur Home Assistant et saisissez la clé interphone partagée. Si plusieurs réseaux sont activés, choisissez celui auquel vos kiosques peuvent accéder.",
+        "description": "Sélectionnez l’utilisateur Home Assistant et saisissez la clé interphone partagée. Si plusieurs réseaux sont activés, choisissez celui auquel vos kiosques peuvent accéder. La transcription avec Whisper est facultative.",
         "data": {
           "key": "Clé interphone partagée",
           "port": "Port d’écoute sur le réseau local",
           "display_name": "Nom affiché sur le kiosque",
           "user_id": "Utilisateur Home Assistant autorisé",
           "network": "Réseau pour les connexions des kiosques",
-          "notify_entity": "Entité de notification de l’application Companion"
+          "notify_entity": "Entité de notification de l’application Companion",
+          "stt_entity": "Transcription vocale avec Whisper"
         }
       },
       "reconfigure": {
-        "title": "Choisir le réseau",
-        "description": "Sélectionnez le réseau Home Assistant auquel vos kiosques peuvent accéder.",
+        "title": "Reconfigurer l’interphone",
+        "description": "Sélectionnez le réseau Home Assistant auquel vos kiosques peuvent accéder. La transcription avec Whisper est facultative.",
         "data": {
-          "network": "Réseau pour les connexions des kiosques"
+          "network": "Réseau pour les connexions des kiosques",
+          "stt_entity": "Transcription vocale avec Whisper"
         }
       }
     },
@@ -48,7 +56,8 @@
       "invalid_user": "Choisissez un utilisateur Home Assistant actif.",
       "port_in_use": "Un autre téléphone utilise déjà ce port.",
       "network_unavailable": "Aucun réseau IPv4 local activé n’est disponible. Vérifiez les paramètres réseau de Home Assistant et réessayez.",
-      "invalid_network": "Sélectionnez un réseau disponible."
+      "invalid_network": "Sélectionnez un réseau disponible.",
+      "invalid_stt": "Sélectionnez une entité de transcription vocale ou laissez le champ Whisper vide."
     }
   },
   "common": {
@@ -56,6 +65,11 @@
     "notification_message": "{caller} vous appelle",
     "notification_open": "Ouvrir",
     "notification_decline": "Refuser",
+    "announcement_title": "Annonce interphone",
+    "announcement_live_message": "{caller} diffuse une annonce",
+    "announcement_saved_message": "{caller} a diffusé une annonce",
+    "announcement_transcript_title": "Annonce de {caller}",
+    "announcement_dismiss": "Quitter",
     "management_title": "Gestion de l’interphone téléphonique",
     "management_error": "La page de gestion du kiosque virtuel n’a pas pu être enregistrée. Consultez les journaux Home Assistant pour vérifier si l’URL est déjà utilisée.",
     "setup_title": "Configuration de l’interphone téléphonique",

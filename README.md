@@ -62,11 +62,21 @@ From a kiosk's device menu, select the virtual phone to open its overview. You c
 
 ### Do not disturb
 
-Open the phone's device in **Settings → Devices & services** and turn on **Do not disturb** to block new incoming calls and their notifications. You can still call a kiosk, and a call that is already ringing or connected continues. Each phone remembers its setting when Home Assistant restarts. To schedule quiet hours, use the switch in a Home Assistant automation.
+Open the phone's device in **Settings → Devices & services** and turn on **Do not disturb** to block new incoming calls and their notifications. You can still call a kiosk, and a call that is already ringing or connected continues. Each phone remembers its setting when Home Assistant restarts. To schedule quiet hours, use the switch in a Home Assistant automation. An announcement that is already playing continues, the same way a connected call does.
+
+### Announcements
+
+**Announce to all** on a kiosk includes this phone when the phone is idle and not on Do not disturb. By default the phone plays the audio as it arrives and shows who is speaking. **Dismiss** leaves the announcement. **Reply** calls that kiosk back as a normal call. Nothing said on the phone is sent into the announcement.
+
+**Play announcements live** is a switch on the phone. Turn it off to keep the recording instead of playing it through the dashboard. The notification then says there was an announcement, and the Phone Intercom card lists saved announcements with **Play**. The phone keeps the last five. They remain until that phone integration reloads.
+
+Whisper is optional. In the integration setup, or when reconfiguring the phone, choose a speech-to-text entity and leave it empty to skip transcription. After one is selected, **Transcribe announcements** appears on the phone and stays off until you turn it on. The notification then carries the transcript. If Whisper cannot take the audio, the notification stays the plain one and the recording can still be played.
+
+A phone that is already in a call or listening to an announcement answers Busy, so the kiosk skips it and keeps talking to everyone else. Do not disturb answers Do not disturb. The phone tells the kiosk it is done on the audio connection. It does not send the call hang-up that would stop the announcement for the other kiosks.
 
 ### Incoming-call notifications
 
-The interface supports English and French and follows the language selected in Home Assistant. Call notifications use Home Assistant’s system language; unsupported languages fall back to English.
+The interface supports English and French and follows the language selected in Home Assistant. Call and announcement notifications use Home Assistant’s system language; unsupported languages fall back to English.
 
 In **Settings → Devices & services**, open a phone's integration and its device to change its configuration entities. **Notification channel** selects an Android Companion app notification channel; leave it empty for the default. **Notification vibration pattern** accepts comma-separated durations in milliseconds, alternating off and on (for example, `0, 500, 200, 500`). Leave it empty to use the channel's existing setting. **Keep call notification until call ends** makes the notification persistent and keeps it visible when tapped; the integration sends a clear command when the call ends. Settings apply to subsequent calls and are independent for each phone.
 

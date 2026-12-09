@@ -9,6 +9,12 @@
       },
       "intercom_tls": {
         "name": "Encrypt intercom communications"
+      },
+      "play_announcements_live": {
+        "name": "Play announcements live"
+      },
+      "transcribe_announcements": {
+        "name": "Transcribe announcements"
       }
     },
     "text": {
@@ -24,21 +30,23 @@
     "step": {
       "user": {
         "title": "Kiosk Satellite HomeAssistant Intercom",
-        "description": "Select the Home Assistant user and enter the shared intercom key. If multiple networks are enabled, choose the one your kiosks can reach.",
+        "description": "Select the Home Assistant user and enter the shared intercom key. If multiple networks are enabled, choose the one your kiosks can reach. Whisper speech-to-text is optional.",
         "data": {
           "key": "Shared intercom key",
           "port": "LAN listener port",
           "display_name": "Name shown on kiosk",
           "user_id": "Authorized Home Assistant user",
           "network": "Network for kiosk connections",
-          "notify_entity": "Companion app notification entity"
+          "notify_entity": "Companion app notification entity",
+          "stt_entity": "Whisper speech-to-text"
         }
       },
       "reconfigure": {
-        "title": "Choose network",
-        "description": "Select the Home Assistant network your kiosks can reach.",
+        "title": "Reconfigure the intercom",
+        "description": "Select the Home Assistant network your kiosks can reach. Whisper speech-to-text is optional.",
         "data": {
-          "network": "Network for kiosk connections"
+          "network": "Network for kiosk connections",
+          "stt_entity": "Whisper speech-to-text"
         }
       }
     },
@@ -48,7 +56,8 @@
       "invalid_user": "Choose an active Home Assistant user.",
       "port_in_use": "Another phone is already using this port.",
       "network_unavailable": "No enabled LAN IPv4 network is available. Check Home Assistant network settings and try again.",
-      "invalid_network": "Select an available network."
+      "invalid_network": "Select an available network.",
+      "invalid_stt": "Select a speech-to-text entity, or leave Whisper empty."
     }
   },
   "common": {
@@ -56,6 +65,11 @@
     "notification_message": "{caller} is calling",
     "notification_open": "Open",
     "notification_decline": "Decline",
+    "announcement_title": "Intercom announcement",
+    "announcement_live_message": "{caller} is announcing",
+    "announcement_saved_message": "{caller} made an announcement",
+    "announcement_transcript_title": "Announcement from {caller}",
+    "announcement_dismiss": "Dismiss",
     "management_title": "Phone Intercom management",
     "management_error": "The virtual kiosk management page could not be registered. Check Home Assistant logs for a URL conflict.",
     "setup_title": "Phone Intercom setup",

@@ -155,6 +155,22 @@ async def main():
         assert notifications[-1]['title'] == 'Appel interphone', notifications[-1]
         assert notifications[-1]['message'] == 'Cuisine vous appelle'
         assert [action['title'] for action in notifications[-1]['data']['actions']] == ['Ouvrir', 'Refuser']
+        broadcast = SimpleNamespace(action='broadcast', name='Cuisine', kind='broadcast')
+        bridge.call = broadcast
+        await bridge.notify(broadcast)
+        assert notifications[-1]['title'] == 'Annonce interphone'
+        assert notifications[-1]['message'] == 'Cuisine diffuse une annonce'
+        assert [action['title'] for action in notifications[-1]['data']['actions']] == ['Ouvrir', 'Quitter']
+        live_id = setting_id('switch', 'play_announcements_live')
+        assert live_id and hass.states.get(live_id).state == 'on'
+        await hass.services.async_call('switch', 'turn_off', {'entity_id': live_id}, blocking=True)
+        saved = SimpleNamespace(name='Cuisine', announcement_id='saved', pcm=b'')
+        await bridge.on_announcement(saved)
+        assert notifications[-1]['title'] == 'Annonce interphone'
+        assert notifications[-1]['message'] == 'Cuisine a diffusé une annonce'
+        assert [action['title'] for action in notifications[-1]['data']['actions']] == ['Ouvrir']
+        await hass.services.async_call('switch', 'turn_on', {'entity_id': live_id}, blocking=True)
+        bridge.call = translated_call
         hass.config.language = 'de'
         await bridge.notify(translated_call)
         assert notifications[-1]['title'] == 'Intercom call'

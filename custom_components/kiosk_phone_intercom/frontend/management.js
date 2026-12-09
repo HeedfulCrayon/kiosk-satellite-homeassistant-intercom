@@ -122,8 +122,8 @@ class KioskPhoneManagement extends HTMLElement {
     const d = this._data;
     root.querySelector('.dot').classList.add('online');
     root.querySelector('.current').textContent = d.name || this._t('Phone');
-    const states = {idle:this._t('Ready'), ringing:this._t('Incoming call'), calling:this._t('Calling'), connecting:this._t('Connecting'), in_call:this._t('In a call')};
-    root.querySelector('.call-state').textContent = states[d.state] || this._t('Unavailable');
+    const states = {idle:'Ready', ringing:'Incoming call', calling:'Calling', connecting:'Connecting', in_call:'In a call', listening:'Announcement'};
+    root.querySelector('.call-state').textContent = this._t(states[d.state] || 'Unavailable');
     const kiosks = Array.isArray(d.kiosks) ? d.kiosks : [];
     root.querySelector('.count').textContent = this._t('{count} discovered', {count:kiosks.length});
     const dashboard = root.querySelector('.dashboard-link');

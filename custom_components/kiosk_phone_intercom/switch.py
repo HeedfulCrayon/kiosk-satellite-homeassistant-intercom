@@ -3,12 +3,16 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 
-from .const import DO_NOT_DISTURB, DOMAIN
+from .const import DO_NOT_DISTURB, DOMAIN, PLAY_ANNOUNCEMENTS_LIVE, STT_ENTITY, TRANSCRIBE_ANNOUNCEMENTS
 from .notification_settings import STICKY, device_info, save_option
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
-    async_add_entities([DoNotDisturbSwitch(entry), PersistentNotificationSwitch(entry), IntercomEncryptionSwitch(entry)])
+    entities = [DoNotDisturbSwitch(entry), PersistentNotificationSwitch(entry),
+                IntercomEncryptionSwitch(entry), PlayAnnouncementsLiveSwitch(entry)]
+    if entry.data.get(STT_ENTITY):
+        entities.append(TranscribeAnnouncementsSwitch(entry))
+    async_add_entities(entities)
 
 
 class _PhoneOptionSwitch(SwitchEntity):
@@ -42,6 +46,26 @@ class DoNotDisturbSwitch(_PhoneOptionSwitch):
     option = DO_NOT_DISTURB
     _attr_translation_key = DO_NOT_DISTURB
     _attr_icon = 'mdi:bell-off-outline'
+
+
+class PlayAnnouncementsLiveSwitch(_PhoneOptionSwitch):
+    """Play an announcement as it arrives. Off keeps a recording for later."""
+
+    option = PLAY_ANNOUNCEMENTS_LIVE
+    _attr_translation_key = PLAY_ANNOUNCEMENTS_LIVE
+    _attr_icon = 'mdi:bullhorn'
+
+    @property
+    def is_on(self):
+        return self.entry.options.get(self.option, True)
+
+
+class TranscribeAnnouncementsSwitch(_PhoneOptionSwitch):
+    """Send a saved announcement through Whisper and notify with the text."""
+
+    option = TRANSCRIBE_ANNOUNCEMENTS
+    _attr_translation_key = TRANSCRIBE_ANNOUNCEMENTS
+    _attr_icon = 'mdi:text'
 
 
 class PersistentNotificationSwitch(_PhoneOptionSwitch):

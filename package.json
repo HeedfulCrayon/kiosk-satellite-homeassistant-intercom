@@ -1,1 +1,1 @@
-{"private":true,"scripts":{"test":"node tests/test_card.cjs && node tests/test_latency.cjs && node tests/test_management_panel.cjs"},"devDependencies":{"jsdom":"^29.1.1"}}
+{"private":true,"scripts":{"test":"node tests/test_card.cjs && node tests/test_latency.cjs && node tests/test_management_panel.cjs && node tests/test_localization.cjs"},"devDependencies":{"jsdom":"^29.1.1"}}

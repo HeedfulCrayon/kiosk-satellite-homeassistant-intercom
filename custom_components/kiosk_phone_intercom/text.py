@@ -5,6 +5,7 @@ from homeassistant.components.text import TextEntity, TextMode
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 
+from .const import DOMAIN
 from .notification_settings import TEXT_SETTINGS, device_info, save_option
 
 
@@ -23,7 +24,7 @@ class NotificationText(TextEntity):
         self.entry = entry
         self.key = key
         self._attr_unique_id = f'{entry.entry_id}_{key}'
-        self._attr_name = name
+        self._attr_translation_key = key
         self._attr_icon = icon
         self._attr_device_info = device_info(entry)
 
@@ -34,6 +35,7 @@ class NotificationText(TextEntity):
     async def async_set_value(self, value):
         value = value.strip()
         if self.key == 'notification_vibration' and value and not re.fullmatch(r'\d+(?:\s*,\s*\d+)*', value):
-            raise HomeAssistantError('Enter comma-separated non-negative millisecond values')
+            raise HomeAssistantError('Enter comma-separated non-negative millisecond values',
+                                     translation_domain=DOMAIN, translation_key='invalid_vibration')
         save_option(self.hass, self.entry, self.key, value)
         self.async_write_ha_state()

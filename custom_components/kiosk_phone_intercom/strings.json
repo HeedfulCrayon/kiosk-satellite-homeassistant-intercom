@@ -2,12 +2,32 @@
   "entity": {
     "select": {
       "stt_entity": {
-        "name": "Speech-to-text entity"
+        "name": "Speech-to-text entity",
+        "state": {
+          "none": "None"
+        }
       }
     },
     "switch": {
       "do_not_disturb": {
         "name": "Do not disturb"
+      },
+      "notification_persistent": {
+        "name": "Keep call notification until call ends"
+      },
+      "intercom_tls": {
+        "name": "Encrypt intercom communications"
+      },
+      "play_announcements_live": {
+        "name": "Audible announcements"
+      }
+    },
+    "text": {
+      "notification_channel": {
+        "name": "Notification channel"
+      },
+      "notification_vibration": {
+        "name": "Notification vibration pattern"
       }
     }
   },
@@ -43,6 +63,31 @@
       "network_unavailable": "No enabled LAN IPv4 network is available. Check Home Assistant network settings and try again.",
       "invalid_network": "Select an available network.",
       "invalid_stt": "Select an available speech-to-text entity or leave the field empty."
+    }
+  },
+  "common": {
+    "dashboard_title": "Phone Intercom",
+    "notification_title": "Intercom call",
+    "notification_message": "{caller} is calling",
+    "notification_open": "Open",
+    "notification_decline": "Decline",
+    "announcement_title": "Intercom announcement",
+    "announcement_live_message": "{caller} is announcing",
+    "announcement_saved_message": "{caller} made an announcement",
+    "announcement_transcript_title": "Announcement from {caller}",
+    "announcement_transcript_message": "Transcript: {transcript}",
+    "announcement_dismiss": "Dismiss",
+    "management_title": "Phone Intercom management",
+    "management_error": "The virtual kiosk management page could not be registered. Check Home Assistant logs for a URL conflict.",
+    "setup_title": "Phone Intercom setup",
+    "setup_error": "Could not create the Phone Intercom dashboard or card resource. See the integration README for manual setup and the Home Assistant logs for details."
+  },
+  "exceptions": {
+    "invalid_vibration": {
+      "message": "Enter comma-separated non-negative millisecond values"
+    },
+    "encryption_reload_failed": {
+      "message": "Could not reload the phone intercom after changing encryption"
     }
   }
 }

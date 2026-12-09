@@ -1,0 +1,123 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const {JSDOM} = require('jsdom');
+
+(async () => {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', {url:'https://ha.example/', runScripts:'outside-only'});
+  const w = dom.window;
+  w.isSecureContext = true;
+  Object.defineProperty(w.navigator, 'mediaDevices', {value:{getUserMedia:async () => ({getTracks:() => []})}});
+  const audioNode = () => ({connect() {}, disconnect() {}});
+  let autoplayAllowed = false;
+  w.AudioContext = class {
+    state = 'suspended';
+    async resume() { if (autoplayAllowed) this.state = 'running'; }
+    async close() { this.state = 'closed'; }
+    createMediaStreamSource() { return audioNode(); }
+    createScriptProcessor() { return audioNode(); }
+    createGain() { return {...audioNode(), gain:{}}; }
+  };
+  const french = JSON.parse(fs.readFileSync('custom_components/kiosk_phone_intercom/frontend/translations/fr.json', 'utf8'));
+  let requested = 0;
+  w.fetch = async url => {
+    assert.equal(url, '/kiosk_phone_intercom/frontend-translations/fr.json');
+    requested++;
+    return {ok:true, json:async () => french};
+  };
+  const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+  w.eval(fs.readFileSync('custom_components/kiosk_phone_intercom/frontend/card.js', 'utf8'));
+  w.eval(fs.readFileSync('custom_components/kiosk_phone_intercom/frontend/management.js', 'utf8'));
+  const pickerEntry = w.customCards.find(item => item.type === 'kiosk-phone-intercom-card');
+  w.document.documentElement.lang = 'fr-CA';
+  assert.equal(pickerEntry.description, 'Appel audio depuis un kiosque, au premier plan');
+  w.document.documentElement.lang = 'de';
+  assert.equal(pickerEntry.description, 'Foreground audio call from a kiosk');
+  let onEvent;
+  let panelState = 'idle';
+  const hass = {language:'fr-CA', connection:{subscribeMessage:async cb => {onEvent = cb; return () => {}; }},
+    callWS:async msg => {
+      if (msg.type.endsWith('/management')) return {name:'Téléphone',state:panelState,kiosks:[],dashboard_path:'/phone'};
+      if (msg.type.endsWith('/announcement')) throw new Error('That announcement is no longer saved');
+      if (msg.action === 'reply') throw new Error('Kiosk is not ready: dnd');
+      return {};
+    }};
+  const card = w.document.createElement('kiosk-phone-intercom-card');
+  card.setConfig({entry_id:'phone'});
+  w.document.body.append(card); card.hass = hass;
+  const panel = w.document.createElement('kiosk-phone-management');
+  panel.hass = hass; w.document.body.append(panel);
+  await flush();
+  assert.equal(requested, 2);
+  assert.match(card.shadowRoot.textContent, /En attente d’un appel/);
+  assert.match(panel.shadowRoot.textContent, /Vue d’ensemble du kiosque virtuel/);
+  assert.equal(panel.shadowRoot.querySelector('.count').textContent, '0 détecté(s)');
+  onEvent({type:'state', state:'ringing', caller:'Cuisine', call_id:'1'});
+  assert.match(card.shadowRoot.textContent, /Cuisine vous appelle/);
+  assert.deepEqual([...card.shadowRoot.querySelectorAll('.buttons button')].map(b=>b.textContent), ['Répondre','Refuser']);
+  onEvent({type:'state', state:'idle', reason:'Call declined'});
+  assert.match(card.shadowRoot.textContent, /Appel refusé/);
+  const cardText = selector => card.shadowRoot.querySelector(selector).textContent;
+  assert.equal(cardText('.enable-audio'), 'Activer le son des annonces');
+  onEvent({type:'state', state:'listening', kind:'broadcast', caller:'Cuisine', call_id:'live', live:true});
+  assert.equal(cardText('.call-label'), 'Annonce');
+  assert.equal(cardText('.status'), 'Cuisine diffuse une annonce.');
+  assert.equal(cardText('.call-reminder'), 'Si vous n’entendez pas le kiosque, appuyez sur « Activer le son des annonces ». Votre microphone reste désactivé.');
+  assert.equal(cardText('.enable-audio'), 'Activer le son des annonces');
+  autoplayAllowed = true;
+  card.shadowRoot.querySelector('.enable-audio').click();
+  await flush();
+  assert.equal(card.shadowRoot.querySelector('.enable-audio'), null);
+  assert.equal(cardText('.call-reminder'), 'Vous entendez le kiosque. Votre microphone reste désactivé.');
+  assert.deepEqual([...card.shadowRoot.querySelectorAll('.buttons button')].map(b=>b.textContent), ['Quitter','Répondre']);
+  onEvent({type:'state', state:'listening', kind:'broadcast', caller:'Cuisine', call_id:'recording', live:false});
+  assert.equal(cardText('.status'), 'Cuisine diffuse une annonce. Elle est en cours d’enregistrement.');
+  assert.equal(cardText('.call-reminder'), 'La lecture en direct est désactivée. Vous pourrez écouter cette annonce ici une fois terminée.');
+  assert.equal(card.shadowRoot.querySelector('.enable-audio'), null);
+  panelState = 'listening';
+  await panel._load();
+  assert.equal(panel.shadowRoot.querySelector('.call-state').textContent, 'Annonce');
+  onEvent({type:'state', state:'idle', reason:'Announcement ended', announcements:[{id:'saved', name:'Cuisine', seconds:5, text:'Dinner is ready'}]});
+  assert.equal(cardText('.error'), 'Annonce terminée');
+  assert.equal(cardText('.saved h3'), 'Annonces enregistrées');
+  assert.equal(card.shadowRoot.querySelector('.saved .kiosk div').firstChild.textContent, 'Cuisine · 5\u00a0s');
+  assert.equal(cardText('.saved-transcript'), 'Dinner is ready');
+  assert.equal(cardText('.saved button'), 'Écouter');
+  card.shadowRoot.querySelector('.saved button').click();
+  await flush();
+  assert.equal(cardText('.error'), 'Cette annonce n’est plus enregistrée');
+  onEvent({type:'state', state:'in_call', caller:'Cuisine', call_id:'1'});
+  const button = card.shadowRoot.querySelector('button.ptt');
+  button.dispatchEvent(new w.MouseEvent('pointerdown', {button:0,bubbles:true,cancelable:true}));
+  card.hass = {...hass, language:'en'};
+  assert.equal(card.shadowRoot.querySelector('button.ptt'), button, 'language change preserves held talk button');
+  button.dispatchEvent(new w.MouseEvent('pointerup', {button:0,bubbles:true,cancelable:true}));
+  await flush();
+  assert.equal(card.shadowRoot.querySelector('button.ptt').textContent, 'Hold to talk');
+  card.hass = {...hass, language:'de'};
+  panel.hass = {...hass, language:'de'};
+  await flush();
+  assert.equal(card.shadowRoot.querySelector('button.ptt').textContent, 'Hold to talk');
+  assert.equal(cardText('.error'), '', 'saved replay errors do not leak into live calls');
+  assert.match(panel.shadowRoot.textContent, /Virtual kiosk overview/);
+  assert.equal(panel.shadowRoot.querySelector('.call-state').textContent, 'Announcement');
+  // Playback starts before fetching the French catalog finishes.
+  w.isSecureContext = false;
+  card.hass = hass;
+  onEvent({type:'state', state:'listening', kind:'broadcast', caller:'Cuisine', call_id:'insecure', live:true});
+  assert.equal(cardText('.error'), 'Announcement audio requires a secure HTTPS connection.');
+  await flush();
+  assert.equal(cardText('.error'), 'L’audio des annonces nécessite une connexion HTTPS sécurisée.');
+  assert.equal(cardText('.call-reminder'), 'L’audio des annonces nécessite une connexion HTTPS sécurisée.');
+  const AudioContext = w.AudioContext;
+  w.isSecureContext = true;
+  w.AudioContext = undefined;
+  onEvent({type:'state', state:'listening', kind:'broadcast', caller:'Cuisine', call_id:'unsupported', live:true});
+  assert.equal(cardText('.call-reminder'), 'Ce navigateur ne prend pas en charge le son des annonces.');
+  assert.equal(cardText('.error'), 'Ce navigateur ne prend pas en charge le son des annonces.');
+  w.AudioContext = AudioContext;
+  card.shadowRoot.querySelector('.buttons button:not(.end)').click();
+  await flush();
+  assert.equal(cardText('.error'), 'Le kiosque n’est pas prêt : Ne pas déranger');
+  panel.remove(); card.remove(); dom.window.close();
+  console.log('Localization simulation passed: French calls and announcements, language changes, fallback and held talk button');
+})().catch(error => {console.error(error);process.exit(1);});

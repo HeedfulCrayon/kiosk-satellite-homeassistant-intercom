@@ -157,8 +157,7 @@ async def main():
             await submit_reconfigure(admin, form, {'network':'test-network', 'stt_entity':stt_entity})
         assert entry.data['stt_entity'] == stt_entity and entry.state.value == 'loaded'
         assert hass.states.get(select_id).state == stt_entity
-        transcription_switch = setting_id('switch', 'transcribe_announcements')
-        assert transcription_switch and hass.states.get(transcription_switch).state == 'off'
+        assert not setting_id('switch', 'transcribe_announcements')
         channel_id = setting_id('text', 'notification_channel')
         vibration_id = setting_id('text', 'notification_vibration')
         persistent_id = setting_id('switch', 'notification_persistent')
@@ -378,8 +377,10 @@ async def main():
 
                     await select_provider(next_entity)
                     await hass.services.async_call('switch', 'turn_off', {'entity_id': dnd_id}, blocking=True)
-                    for key, action in [('play_announcements_live', 'turn_off'), ('transcribe_announcements', 'turn_on')]:
-                        await hass.services.async_call('switch', action, {'entity_id': setting_id('switch', key)}, blocking=True)
+                    audible = setting_id('switch', 'play_announcements_live')
+                    await hass.services.async_call('switch', 'turn_off', {'entity_id': audible}, blocking=True)
+                    await next_matching(phone, lambda msg: msg.get('event', {}).get('audible_announcements') is False)
+                    notifications.clear()
                     broadcast_pcm = b'\x01\x00\xff\x7f'
                     received_audio = []
                     finish_recognition = asyncio.Event()
@@ -390,22 +391,24 @@ async def main():
                         await finish_recognition.wait()
                         return SpeechResult('Dinner is ready', SpeechResultState.SUCCESS)
 
+                    async def send_broadcast(call_id):
+                        def broadcast_token():
+                            return issue(KEY, call_id, 'kiosk123', secrets.token_urlsafe(9))
+                        async with session.post(f'http://127.0.0.1:{bridge_port}/api/intercom/call',
+                            json={'call':call_id,'kind':'broadcast','from':{'id':'kiosk123','name':'Kitchen','port':kiosk_port}},
+                            headers={'Authorization':'Bearer '+broadcast_token()}) as invite:
+                            assert (await invite.json())['status'] == 'listening'
+                        async with session.ws_connect(f'http://127.0.0.1:{bridge_port}/api/intercom/audio/{call_id}',
+                                                      params={'token':broadcast_token()}) as kiosk:
+                            assert await asyncio.wait_for(kiosk.receive_json(), 5) == {'type':'talk','on':False}
+                            await kiosk.send_bytes(broadcast_pcm)
+                            await kiosk.send_json({'type':'end'})
+                            await asyncio.wait_for(kiosk.receive(), 5)
+
                     engine = SimpleNamespace(supported_languages=['en'], async_process_audio_stream=recognize)
                     with patch('custom_components.kiosk_phone_intercom.transcript.async_get_speech_to_text_engine', return_value=engine) as lookup:
-                        def broadcast_token():
-                            return issue(KEY, 'broadcast1', 'kiosk123', secrets.token_urlsafe(9))
-
                         try:
-                            async with session.post(f'http://127.0.0.1:{bridge_port}/api/intercom/call',
-                                json={'call':'broadcast1','kind':'broadcast','from':{'id':'kiosk123','name':'Kitchen','port':kiosk_port}},
-                                headers={'Authorization':'Bearer '+broadcast_token()}) as invite:
-                                assert (await invite.json())['status'] == 'listening'
-                            async with session.ws_connect(f'http://127.0.0.1:{bridge_port}/api/intercom/audio/broadcast1',
-                                                          params={'token':broadcast_token()}) as kiosk:
-                                assert await asyncio.wait_for(kiosk.receive_json(), 5) == {'type':'talk','on':False}
-                                await kiosk.send_bytes(broadcast_pcm)
-                                await kiosk.send_json({'type':'end'})
-                                await asyncio.wait_for(kiosk.receive(), 5)
+                            await send_broadcast('broadcast1')
                             saved = await next_matching(phone, lambda x: bool(x.get('event', {}).get('announcements')))
                             recording = saved['event']['announcements'][0]
                             assert recording['text'] == ''
@@ -418,8 +421,35 @@ async def main():
                         assert update['event']['announcements'][0] == {**recording, 'text':'Dinner is ready'}
                         lookup.assert_called_once_with(hass, next_entity)
                         assert received_audio == [broadcast_pcm]
+                    async with asyncio.timeout(5):
+                        while not notifications:
+                            await asyncio.sleep(.01)
+                    assert [notice['message'] for notice in notifications] == ['Transcript: Dinner is ready']
+
+                    stall = asyncio.Event()
+                    async def unavailable(*_):
+                        await stall.wait()
+
+                    notifications.clear()
+                    with patch('custom_components.kiosk_phone_intercom.transcribe_pcm', side_effect=unavailable) as slow:
+                        with patch('custom_components.kiosk_phone_intercom.TRANSCRIPTION_TIMEOUT', .05):
+                            await send_broadcast('slow-provider')
+                            async with asyncio.timeout(5):
+                                while not notifications:
+                                    await asyncio.sleep(.01)
+                        slow.assert_awaited_once()
+                    assert [notice['message'] for notice in notifications] == ['Kitchen made an announcement']
+
                     await select_provider('None')
                     assert entry.data['stt_entity'] == ''
+                    notifications.clear()
+                    with patch('custom_components.kiosk_phone_intercom.transcribe_pcm', side_effect=AssertionError) as unused:
+                        await send_broadcast('no-provider')
+                        async with asyncio.timeout(5):
+                            while not notifications:
+                                await asyncio.sleep(.01)
+                        unused.assert_not_called()
+                    assert [notice['message'] for notice in notifications] == ['Kitchen made an announcement']
                     hass.states.async_remove(next_entity)
                     await hass.async_block_till_done()
                     assert hass.states.get(select_id).attributes['options'] == ['None', stt_entity]
@@ -428,6 +458,21 @@ async def main():
                     assert result['success'] and base64.b64decode(result['result']['pcm']) == broadcast_pcm
                     await select_provider(stt_entity)
                     await hass.services.async_call('switch', 'turn_on', {'entity_id': dnd_id}, blocking=True)
+            # Migrate both old switch settings without opting a phone into audio sharing.
+            for previously_enabled in (True, False):
+                assert await hass.config_entries.async_unload(entry.entry_id)
+                legacy_toggle = registry.async_get_or_create('switch', 'kiosk_phone_intercom',
+                    f'{entry.entry_id}_transcribe_announcements', config_entry=entry)
+                hass.config_entries.async_update_entry(entry, minor_version=1,
+                    data={**entry.data, 'stt_entity':stt_entity},
+                    options={**entry.options, 'transcribe_announcements':previously_enabled})
+                assert await hass.config_entries.async_setup(entry.entry_id)
+                assert not registry.async_get(legacy_toggle.entity_id)
+                assert entry.minor_version == 2 and 'transcribe_announcements' not in entry.options
+                expected_provider = stt_entity if previously_enabled else 'None'
+                assert hass.states.get(select_id).state == expected_provider
+            await hass.services.async_call('select', 'select_option',
+                {'entity_id': select_id, 'option': stt_entity}, blocking=True, context=Context(user_id=user.id))
             # Simulate a 0.2 upgrade with a previously generated, edited dashboard.
             saved_data = dict(entry.data)
             assert await hass.config_entries.async_unload(entry.entry_id)

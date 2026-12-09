@@ -10,6 +10,7 @@ from .notifications import mobile_notify_target
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     VERSION = 1
+    MINOR_VERSION = 2
 
     async def async_step_user(self, user_input=None):
         entries = self._async_current_entries()

@@ -5,13 +5,14 @@ const { JSDOM } = require('jsdom');
 (async () => {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', {url:'https://ha.example/',runScripts:'outside-only'});
   const w = dom.window;
-  Object.defineProperty(w, 'isSecureContext', {value:true});
-  let stopped = false, captured, delivered, stoppedContext = false, playbacks = 0;
+  Object.defineProperty(w, 'isSecureContext', {value:true, configurable:true});
+  let stopped = false, captured, delivered, stoppedContext = false, playbacks = 0, autoplayBlocked = false;
   const track = {stop: () => {stopped = true;}};
   Object.defineProperty(w.navigator, 'mediaDevices', {value:{getUserMedia: async () => ({getTracks:()=>[track]})}});
   class FakeAudioContext {
-    constructor(){this.sampleRate=48000;this.currentTime=10;this.destination={};}
-    resume(){return Promise.resolve();} close(){stoppedContext=true;return Promise.resolve();}
+    constructor(){this.sampleRate=48000;this.currentTime=10;this.destination={};this.state='suspended';}
+    resume(){if (autoplayBlocked) return new Promise(() => {}); this.state='running'; return Promise.resolve();}
+    close(){stoppedContext=true;this.state='closed';return Promise.resolve();}
     createMediaStreamSource(){return {connect(){},disconnect(){}};}
     createScriptProcessor(){captured={connect(){},disconnect(){}};return captured;}
     createGain(){return {gain:{value:1},connect(){},disconnect(){}};}
@@ -163,6 +164,22 @@ const { JSDOM } = require('jsdom');
   onEvent({type:'state', state:'idle', caller:'', reason:'Announcement ended'});
   assert.match(card.shadowRoot.textContent, /Announcement ended/);
 
+  autoplayBlocked = true;
+  stoppedContext = false;
+  onEvent({type:'state', state:'listening', caller:'Kitchen', call_id:'autoplay', kind:'broadcast'});
+  const pendingHeard = playbacks;
+  onEvent({type:'audio', pcm:Buffer.from([0, 0, 0, 0]).toString('base64')});
+  assert.equal(playbacks, pendingHeard);
+  const enable = [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Enable announcement audio');
+  assert.ok(enable, 'a blocked browser offers a manual way to start audio');
+  autoplayBlocked = false;
+  await enable.onclick();
+  assert.equal(playbacks, pendingHeard + 1, 'unlocking audio plays the queued frame');
+  onEvent({type:'state', state:'idle', caller:'', reason:'Announcement ended'});
+  assert.equal(stoppedContext, false, 'normal end lets the queued final audio play');
+  await new Promise(r => setTimeout(r, 280));
+  assert.equal(stoppedContext, true, 'the playback context closes after the queue drains');
+
   onEvent({type:'state', state:'listening', caller:'Kitchen', call_id:'announcement-2', kind:'broadcast', caller_id:'kitchen'});
   await new Promise(r => setTimeout(r, 0));
   const previousCall = hass.callWS;
@@ -191,6 +208,8 @@ const { JSDOM } = require('jsdom');
     {id:'saved-2', name:'Office', seconds:2, text:''},
   ];
   const idle = {type:'state', state:'idle', caller:'', call_id:'', kiosks:[{id:'k1', name:'Kitchen', status:'ready'}]};
+  onEvent({...idle, audible_announcements:false});
+  assert.doesNotMatch(card.shadowRoot.textContent, /Enable announcement audio/, 'text-only mode does not ask to enable audio');
   onEvent({...idle, announcements});
   assert.match(card.shadowRoot.textContent, /Saved announcements/);
   assert.equal(card.shadowRoot.querySelectorAll('.saved button').length, 2);
@@ -210,6 +229,88 @@ const { JSDOM } = require('jsdom');
   const savedHeard = playbacks;
   await play.onclick();
   assert.equal(playbacks, savedHeard + 1, 'playing a saved announcement plays its audio');
+
+  // A long replay must not block or get mistaken for a new live broadcast.
+  hass.callWS = async () => ({pcm: Buffer.alloc(160000).toString('base64')});
+  await play.onclick();
+  const replayContext = card._audio.ctx;
+  const beforeLive = playbacks;
+  const firstLive = {type:'state', state:'listening', caller:'Kitchen', call_id:'first-live', kind:'broadcast'};
+  const frame = {type:'audio', pcm:Buffer.alloc(4).toString('base64')};
+  onEvent(firstLive);
+  await Promise.resolve();
+  onEvent(frame);
+  assert.equal(replayContext.state, 'closed', 'new live audio stops saved replay');
+  assert.equal(playbacks, beforeLive + 1, 'new live audio does not share the replay queue');
+
+  const liveContext = card._audio.ctx;
+  liveContext.state = 'interrupted';
+  liveContext.onstatechange?.();
+  assert.match(card.shadowRoot.textContent, /Enable announcement audio/);
+  const beforeResume = playbacks;
+  onEvent(frame);
+  assert.equal(playbacks, beforeResume);
+  liveContext.state = 'running';
+  liveContext.onstatechange?.();
+  assert.equal(playbacks, beforeResume + 1, 'resuming flushes queued live audio');
+
+  onEvent({...idle, reason:'Announcement ended'});
+  assert.ok(![...card.shadowRoot.querySelectorAll('button')].some(b => b.textContent === 'Enable announcement audio'),
+    'the idle audio control cannot cut off a draining tail');
+  const tailEnd = card._drainingAudio.end;
+  onEvent({...firstLive, call_id:'second-live'});
+  await Promise.resolve();
+  assert.equal(liveContext.state, 'running', 'a consecutive broadcast does not cut off the previous tail');
+  assert.equal(card._audio.ctx, liveContext);
+  onEvent(frame);
+  assert.equal(delivered, tailEnd, 'the next frame starts after the previous tail');
+  assert.equal(playbacks, beforeResume + 2, 'the second broadcast is also heard');
+
+  onEvent({...idle, announcements, reason:'Announcement ended'});
+  let replayReject, replayStarted;
+  const replayRequested = new Promise(resolve => { replayStarted = resolve; });
+  hass.callWS = () => {
+    replayStarted();
+    return new Promise((_, reject) => { replayReject = reject; });
+  };
+  const replayPending = card.shadowRoot.querySelector('.saved button').onclick();
+  await replayRequested;
+  onEvent({...firstLive, call_id:'during-fetch'});
+  const liveActions = [...card.shadowRoot.querySelectorAll('.buttons button')];
+  assert.ok(liveActions.length >= 2 && liveActions.every(button => !button.disabled),
+    'cancelling replay releases live controls without waiting for its response');
+  replayReject(new Error('Stale replay error'));
+  await replayPending;
+  assert.doesNotMatch(card.shadowRoot.textContent, /Stale replay error/);
+  onEvent({...idle, announcements, reason:'Announcement ended'});
+  hass.callWS = async () => { throw new Error('Saved recording expired'); };
+  await card.shadowRoot.querySelector('.saved button').onclick();
+  assert.match(card.shadowRoot.textContent, /Saved recording expired/);
+  onEvent({...firstLive, call_id:'after-error'});
+  await Promise.resolve();
+  assert.doesNotMatch(card.shadowRoot.textContent, /Saved recording expired/);
+  onEvent({...idle, announcements});
+  let finishHidden, hiddenStarted;
+  const hiddenRequested = new Promise(resolve => { hiddenStarted = resolve; });
+  hass.callWS = () => {
+    hiddenStarted();
+    return new Promise(resolve => { finishHidden = resolve; });
+  };
+  const hiddenReplay = card.shadowRoot.querySelector('.saved button').onclick();
+  await hiddenRequested;
+  hidden = true;
+  card._onVisibility();
+  hidden = false;
+  card._onVisibility();
+  assert.equal(card.shadowRoot.querySelector('.saved button').disabled, false, 'backgrounding releases replay controls');
+  const playbacksAfterCancel = playbacks;
+  finishHidden({pcm: frame.pcm});
+  await hiddenReplay;
+  assert.equal(playbacks, playbacksAfterCancel, 'a cancelled replay cannot start from its stale response');
+  Object.defineProperty(w, 'isSecureContext', {value:false, configurable:true});
+  onEvent({...firstLive, call_id:'insecure'});
+  assert.doesNotMatch(card.shadowRoot.textContent, /Enable announcement audio/);
+  assert.match(card.shadowRoot.textContent, /requires a secure HTTPS connection/);
   hass.callWS = previousCall;
   dom.window.close();
   console.log('Card simulation passed: roster, outgoing call, PTT hold/release/cancel/keyboard, hands-free, announcements and cleanup');

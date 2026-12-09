@@ -29,7 +29,8 @@ def saved_announcement_notification(entry, name, announcement_id, text=''):
     """Notification for an announcement the phone kept instead of playing live."""
     path = entry.data.get('dashboard_path', '/lovelace/intercom')
     if text:
-        title, message = f'Announcement from {name}', text
+        # Companion App interprets some exact message bodies as commands.
+        title, message = f'Announcement from {name}', f'Transcript: {text}'
     else:
         title, message = 'Intercom announcement', f'{name} made an announcement'
     data = {

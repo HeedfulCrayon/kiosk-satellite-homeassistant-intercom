@@ -385,6 +385,8 @@ async def test_announcement_can_be_saved_instead_of_played_live(setup_peer):
     bridge.play_announcements_live = lambda: False
     await invite(client, base, port, call='announce-1', kind='broadcast')
     assert bridge.snapshot()['live'] is False
+    bridge.play_announcements_live = lambda: True
+    assert bridge.snapshot()['live'] is False  # A change applies to the next broadcast.
     pcm = b'\x01\x00\xff\x7f'
     async with client.ws_connect(base.replace('http:', 'ws:') + '/api/intercom/audio/announce-1',
                                   params={'token': token('announce-1')}) as ws:

@@ -14,10 +14,10 @@ from homeassistant.components.network import MDNS_TARGET_IP, async_get_source_ip
 from homeassistant.components.zeroconf import async_get_async_instance
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
-from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import config_validation as cv, entity_registry as er
 
 from .bridge import Bridge, LAN_NETWORKS
-from .const import DO_NOT_DISTURB, DOMAIN, NAME, PLAY_ANNOUNCEMENTS_LIVE, STT_ENTITY, TRANSCRIBE_ANNOUNCEMENTS
+from .const import DO_NOT_DISTURB, DOMAIN, NAME, PLAY_ANNOUNCEMENTS_LIVE, STT_ENTITY
 from .dashboard import ensure_dashboard, remove_dashboard_view
 from .discovery import IdentityCoordinator, KioskDiscovery, safe_admin_origin
 from .mdns import Announcer, announcement
@@ -31,6 +31,7 @@ _LOGGER = logging.getLogger(__name__)
 MANAGEMENT_PATH = 'kiosk-phone-intercom-manage'
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = ['select', 'switch', 'text']
+TRANSCRIPTION_TIMEOUT = 20
 
 
 async def async_setup(hass, config):
@@ -93,6 +94,23 @@ async def async_get_local_address(hass, selected_network=None):
         ) from exc
 
 
+async def async_migrate_entry(hass, entry):
+    if entry.version != 1:
+        return False
+    if entry.minor_version < 2:
+        data = dict(entry.data)
+        options = dict(entry.options)
+        obsolete = 'transcribe_announcements'
+        # An old selection with transcription off was not consent to send audio.
+        if not options.pop(obsolete, False):
+            data.pop(STT_ENTITY, None)
+        registry = er.async_get(hass)
+        if entity_id := registry.async_get_entity_id('switch', DOMAIN, f'{entry.entry_id}_{obsolete}'):
+            registry.async_remove(entity_id)
+        hass.config_entries.async_update_entry(entry, data=data, options=options, minor_version=2)
+    return True
+
+
 async def async_setup_entry(hass, entry):
     local_ip = await async_get_local_address(hass, entry.data.get('network'))
     if entry.title == 'Kiosk Phone Intercom':
@@ -128,7 +146,7 @@ async def async_setup_entry(hass, entry):
         return d['notify_service']  # Existing configurations retain their original action.
 
     async def notify(call):
-        if getattr(call, 'kind', 'call') == 'broadcast' and not bridge.play_announcements_live():
+        if getattr(call, 'kind', 'call') == 'broadcast':
             return
         async with notification_lock:
             if bridge.call is not call:
@@ -142,14 +160,17 @@ async def async_setup_entry(hass, entry):
     async def on_saved(saved):
         text = ''
         entity_id = entry.data.get(STT_ENTITY) or ''
-        if entity_id and entry.options.get(TRANSCRIBE_ANNOUNCEMENTS, False):
+        if entity_id:
             try:
-                text = await transcribe_pcm(hass, entity_id, saved.pcm)
+                async with asyncio.timeout(TRANSCRIPTION_TIMEOUT):
+                    text = await transcribe_pcm(hass, entity_id, saved.pcm)
+            except TimeoutError:
+                _LOGGER.warning('Announcement transcription timed out')
             except Exception:
                 _LOGGER.exception('Could not transcribe an announcement')
             if text:
                 bridge.set_transcript(saved.announcement_id, text)
-        if bridge.play_announcements_live() and not text:
+        if saved.audible:
             return
         title, message, data = saved_announcement_notification(entry, saved.name, saved.announcement_id, text)
         async with notification_lock:
@@ -158,6 +179,8 @@ async def async_setup_entry(hass, entry):
             }, blocking=True)
 
     async def clear_notification(call):
+        if getattr(call, 'kind', 'call') == 'broadcast':
+            return
         async with notification_lock:
             await hass.services.async_call('notify', notification_service(), {
                 'message': 'clear_notification',

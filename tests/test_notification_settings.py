@@ -19,7 +19,7 @@ def entry(identifier):
 def attach(entity):
     def update(config_entry, *, options):
         config_entry.options = options
-    entity.hass = SimpleNamespace(config_entries=SimpleNamespace(async_update_entry=update))
+    entity.hass = SimpleNamespace(data={}, config_entries=SimpleNamespace(async_update_entry=update))
     entity.async_write_ha_state = Mock()
 
 
@@ -56,7 +56,9 @@ def test_saved_announcement_notification_uses_text_when_whisper_has_some():
     assert (title, message) == ('Intercom announcement', 'Kitchen made an announcement')
     assert data['actions'] == [{'action': 'URI', 'title': 'Open', 'uri': '/phone/view'}]
     title, message, _ = saved_announcement_notification(phone, 'Kitchen', 'ann-1', 'Dinner is ready')
-    assert (title, message) == ('Announcement from Kitchen', 'Dinner is ready')
+    assert (title, message) == ('Announcement from Kitchen', 'Transcript: Dinner is ready')
+    _, message, _ = saved_announcement_notification(phone, 'Kitchen', 'ann-1', 'request_location_update')
+    assert message == 'Transcript: request_location_update'
 
 
 async def test_live_announcements_default_on_and_can_be_turned_off():

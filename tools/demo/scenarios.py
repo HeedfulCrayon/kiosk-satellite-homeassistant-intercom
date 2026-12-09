@@ -1,0 +1,91 @@
+"""UI flows that run after generic install, registration, and setup."""
+import asyncio
+import json
+import re
+import subprocess
+import time
+
+from playwright.async_api import expect
+
+from harness import caption, HA, COMPONENT, KIOSK_NAME
+
+
+async def setup_only(page, instance, entry, dash, card, mark_audio):
+    await caption(page, 'Setup verified · the phone dashboard can see the simulated kiosk', 2.3)
+
+
+def speech(text):
+    wav = subprocess.run(['espeak-ng', '-v', 'en-us', '-s', '155', '--stdout', text],
+                         stdout=subprocess.PIPE, check=True).stdout
+    return subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-i', 'pipe:0',
+                           '-ac', '1', '-ar', '16000', '-f', 's16le', 'pipe:1'],
+                          input=wav, stdout=subprocess.PIPE, check=True).stdout
+
+
+async def announcements(page, instance, entry, dash, card, mark_audio):
+    from homeassistant.helpers import entity_registry as er
+
+    live_pcm, saved_pcm = await asyncio.gather(
+        asyncio.to_thread(speech, 'Dinner is ready. Please meet in the kitchen in five minutes.'),
+        asyncio.to_thread(speech, 'Reminder: the front door is locked. The spare keys are on the counter.'),
+    )
+    print('Announcement: live', flush=True)
+    live_start = time.monotonic()
+    live = asyncio.create_task(instance.broadcast(live_pcm))
+    await expect(card.get_by_text('You can hear the kiosk. Your microphone stays off.')).to_be_visible()
+    await expect(card.get_by_role('button', name='Reply', exact=True)).to_be_enabled()
+    await caption(page, 'Live announcement · audio from the kiosk, microphone off', .15)
+    await live
+    mark_audio('live', live_start)
+    await asyncio.sleep(1.0)
+
+    dismiss = asyncio.create_task(instance.broadcast(dismiss=True))
+    await expect(card.get_by_role('button', name='Dismiss', exact=True)).to_be_enabled()
+    await caption(page, 'Dismiss leaves the announcement only on this phone', 1.6)
+    await card.get_by_role('button', name='Dismiss', exact=True).click()
+    await dismiss
+    await expect(card.get_by_role('button', name='Call', exact=True)).to_be_enabled()
+    await asyncio.sleep(.65)
+
+    reg = er.async_get(instance.hass)
+    switch_id = reg.async_get_entity_id('switch', COMPONENT, entry.entry_id + '_play_announcements_live')
+    assert switch_id, "This revision does not have the announcement playback setting"
+    switch = reg.async_get(switch_id)
+    assert switch is not None and switch.device_id and instance.hass.states.get(switch_id).state == 'on'
+    await page.goto(HA + '/config/devices/device/' + switch.device_id, wait_until='domcontentloaded')
+    # Older revisions used a different label for this same switch.
+    control = page.get_by_role('switch', name=re.compile(r'^Toggle Demo Phone (Audible announcements|Play announcements live)$'))
+    await expect(control).to_be_visible()
+    await caption(page, '3. On the phone’s device page, turn off live announcement audio', 2.0)
+    box = await control.bounding_box()
+    assert box
+    await page.mouse.click(box['x'] + box['width']/2, box['y'] + box['height']/2)
+    for _ in range(40):
+        if instance.hass.states.get(switch_id).state == 'off':
+            break
+        await asyncio.sleep(.1)
+    assert instance.hass.states.get(switch_id).state == 'off'
+    await asyncio.sleep(.85)
+
+    await page.goto(dash, wait_until='domcontentloaded')
+    await expect(card.get_by_role('button', name='Call', exact=True)).to_be_enabled()
+    print('Announcement: saved', flush=True)
+    saved = asyncio.create_task(instance.broadcast(saved_pcm, check_saved=True))
+    await expect(card.get_by_text('Live playback is off.', exact=False)).to_be_visible()
+    await caption(page, 'This announcement is being saved, not played live', .2)
+    await saved
+    await expect(card.get_by_role('heading', name='Saved announcements')).to_be_visible()
+    await caption(page, '4. Under Saved announcements, press Play to listen', 1.65)
+    print('Announcement: replay', flush=True)
+    replay_start = time.monotonic()
+    await card.get_by_role('button', name='Play', exact=True).last.click()
+    await caption(page, 'Replaying the saved audio from Kitchen Kiosk', 5.3)
+    mark_audio('replay', replay_start)
+    status = (await card.locator('.error').inner_text()).strip()
+    assert status in ('', 'Announcement ended'), status
+    assert any('announcement' in json.dumps(push).lower() for push in instance.push)
+    await caption(page, 'Done · Phone and kiosk are simulated; transcription was not enabled', 2.65)
+    print('Verified announcements walkthrough: live UI, dismiss, saved PCM, replay UI and mock push', flush=True)
+
+
+SCENARIOS = {'setup': setup_only, 'announcements': announcements}

@@ -1,5 +1,10 @@
 {
   "entity": {
+    "select": {
+      "stt_entity": {
+        "name": "Speech-to-text entity"
+      }
+    },
     "switch": {
       "do_not_disturb": {
         "name": "Do not disturb"
@@ -10,21 +15,23 @@
     "step": {
       "user": {
         "title": "Kiosk Satellite HomeAssistant Intercom",
-        "description": "Select the Home Assistant user and enter the shared intercom key. If multiple networks are enabled, choose the one your kiosks can reach.",
+        "description": "Select the Home Assistant user and enter the shared intercom key. If multiple networks are enabled, choose the one your kiosks can reach. You can also choose a speech-to-text entity later from the phone's device page.",
         "data": {
           "key": "Shared intercom key",
           "port": "LAN listener port",
           "display_name": "Name shown on kiosk",
           "user_id": "Authorized Home Assistant user",
           "network": "Network for kiosk connections",
-          "notify_entity": "Companion app notification entity"
+          "notify_entity": "Companion app notification entity",
+          "stt_entity": "Speech-to-text entity (optional)"
         }
       },
       "reconfigure": {
-        "title": "Choose network",
-        "description": "Select the Home Assistant network your kiosks can reach.",
+        "title": "Reconfigure phone intercom",
+        "description": "Select the network your kiosks can reach and an optional speech-to-text entity. Clear the entity to stop transcribing announcements for this phone.",
         "data": {
-          "network": "Network for kiosk connections"
+          "network": "Network for kiosk connections",
+          "stt_entity": "Speech-to-text entity (optional)"
         }
       }
     },
@@ -34,7 +41,8 @@
       "invalid_user": "Choose an active Home Assistant user.",
       "port_in_use": "Another phone is already using this port.",
       "network_unavailable": "No enabled LAN IPv4 network is available. Check Home Assistant network settings and try again.",
-      "invalid_network": "Select an available network."
+      "invalid_network": "Select an available network.",
+      "invalid_stt": "Select an available speech-to-text entity or leave the field empty."
     }
   }
 }

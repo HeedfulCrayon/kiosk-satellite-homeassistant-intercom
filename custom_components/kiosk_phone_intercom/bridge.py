@@ -72,6 +72,7 @@ class Call:
     # `call` is a two-way conversation. `broadcast` is Announce to all:
     # the kiosk sends audio and this phone only listens.
     kind: str = 'call'
+    audible: bool = True
     recorded: bytearray = field(default_factory=bytearray)
 
 
@@ -81,6 +82,7 @@ class SavedAnnouncement:
     caller_id: str
     name: str
     pcm: bytes
+    audible: bool = True
     text: str = ''
 
     @property
@@ -119,12 +121,13 @@ class Bridge:
     def snapshot(self):
         c = self.call
         state = {"state": c.state if c else "idle", "caller": c.name if c else "", "call_id": c.call_id if c else "",
-                 "reason": self.last_reason if not c else "", "kiosks": self.discovery.snapshot() if self.discovery else []}
+                 "reason": self.last_reason if not c else "", "kiosks": self.discovery.snapshot() if self.discovery else [],
+                 "audible_announcements": bool(self.play_announcements_live())}
         if c:
             state["kind"] = c.kind
             if c.kind == "broadcast":
                 state["caller_id"] = c.caller_id
-                state["live"] = bool(self.play_announcements_live())
+                state["live"] = c.audible
         if c and c.state == "calling" and c.invite_status:
             state["invite_status"] = c.invite_status
         state["announcements"] = [
@@ -243,7 +246,8 @@ class Bridge:
             self.last_reason = ''
             listening = kind == 'broadcast'
             c = Call(call_id, sender, request.remote, port, name, 'KPI_DECLINE_' + secrets.token_urlsafe(24),
-                     state='listening' if listening else 'ringing', kind=kind)
+                     state='listening' if listening else 'ringing', kind=kind,
+                     audible=bool(self.play_announcements_live()) if listening else True)
             c.incoming_budget = AudioBudget()
             c.outgoing_budget = AudioBudget()
             self.call = c
@@ -478,7 +482,7 @@ class Bridge:
                         break
                     if c.kind == 'broadcast':
                         self._record_announcement(c, msg.data)
-                    if c.kind != 'broadcast' or self.play_announcements_live():
+                    if c.kind != 'broadcast' or c.audible:
                         self.publish({'type': 'audio', 'pcm': base64.b64encode(msg.data).decode()}, c.owner)
                 elif msg.type == WSMsgType.TEXT and '"end"' in msg.data:
                     break
@@ -507,7 +511,8 @@ class Bridge:
     def _keep_announcement(self, call):
         if not call.recorded:
             return None
-        saved = SavedAnnouncement(secrets.token_urlsafe(9), call.caller_id, call.name, bytes(call.recorded))
+        saved = SavedAnnouncement(secrets.token_urlsafe(9), call.caller_id, call.name, bytes(call.recorded),
+                                  audible=call.audible)
         self.saved_announcements.append(saved)
         while len(self.saved_announcements) > MAX_SAVED_ANNOUNCEMENTS:
             self.saved_announcements.pop(0)

@@ -86,17 +86,18 @@ async def test_migrates_separate_dashboards_without_deleting_or_modifying_origin
 
 
 @pytest.fixture
-async def managed_phone(monkeypatch):
+async def managed_phone(monkeypatch, request):
     hass, collection, dashboards, entries = make_env()
     monkeypatch.setattr('custom_components.kiosk_phone_intercom.dashboard.ensure_resource', AsyncMock())
     monkeypatch.setattr('custom_components.kiosk_phone_intercom.dashboard.dashboards_collection', lambda hass: collection)
     monkeypatch.setattr('custom_components.kiosk_phone_intercom.dashboard.frontend.async_panel_exists', lambda hass, path: False)
     phone = entry('ABC', 'user-a', 'Alice')
     entries.append(phone)
-    await ensure_dashboard(hass, phone)
+    await ensure_dashboard(hass, phone, title=getattr(request, 'param', None))
     return hass, phone, dashboards[phone.data['managed_dashboard']], collection
 
 
+@pytest.mark.parametrize('managed_phone', [None, 'Interphone téléphonique'], indirect=True)
 async def test_remove_only_phone_view_then_last_generated_dashboard(managed_phone):
     hass, first, dashboard, collection = managed_phone
     second = entry('DEF', 'user-b', 'Bob')

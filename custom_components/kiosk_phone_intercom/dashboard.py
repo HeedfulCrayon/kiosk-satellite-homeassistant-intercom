@@ -64,7 +64,7 @@ def dashboards_collection(hass):
     return collection
 
 
-async def ensure_dashboard(hass, entry):
+async def ensure_dashboard(hass, entry, *, title=None):
     """Reuse a managed dashboard and append a view without replacing user edits."""
     async with dashboard_lock(hass):
         await ensure_resource(hass)
@@ -86,11 +86,14 @@ async def ensure_dashboard(hass, entry):
             while path in used or frontend.async_panel_exists(hass, path):
                 path = f'{base}-{suffix}'
                 suffix += 1
-            created = await collection.async_create_item({'url_path': path, **DASHBOARD_SETTINGS})
+            created = await collection.async_create_item({
+                'url_path': path, **DASHBOARD_SETTINGS, 'title': title or DASHBOARD_SETTINGS['title'],
+            })
         dashboard = dashboards[path]
         try:
             if created:
                 owner = uuid4().hex
+                initial_title = created['title']
                 config = {DASHBOARD_OWNER: owner, 'views': []}
             else:
                 config = deepcopy(await dashboard.async_load(False))
@@ -98,6 +101,9 @@ async def ensure_dashboard(hass, entry):
                     raise HomeAssistantError('The managed Phone Intercom dashboard has been replaced')
                 owner = next((e.data['dashboard_owner'] for e in entries
                               if e.data.get('managed_dashboard') == path and e.data.get('dashboard_owner')), None)
+                initial_title = next((e.data['dashboard_title'] for e in entries
+                                      if e.data.get('managed_dashboard') == path and e.data.get('dashboard_title')),
+                                     DASHBOARD_SETTINGS['title'])
             views = config.setdefault('views', [])
             current_path = entry.data.get('dashboard_path', '')
             if entry.data.get('managed_dashboard') == path and current_path.startswith(f'/{path}/'):
@@ -129,6 +135,7 @@ async def ensure_dashboard(hass, entry):
                 await dashboard.async_save(config)
             hass.config_entries.async_update_entry(entry, data={**entry.data, 'managed_dashboard': path,
                                                                  'dashboard_owner': owner,
+                                                                 'dashboard_title': initial_title,
                                                                  'dashboard_path': f'/{path}/{view_path}'})
         except Exception:
             if created and dashboards.get(path) is dashboard:
@@ -173,8 +180,9 @@ async def remove_dashboard_view(hass, entry):
             return
         # Legacy dashboards have no creation token. Their exact generated phone
         # view is identifiable, but their URL alone cannot identify the dashboard.
+        initial_title = entry.data.get('dashboard_title', DASHBOARD_SETTINGS['title'])
         if (owner and config == {DASHBOARD_OWNER: owner, 'views': []}
-                and item == {'id': item['id'], 'url_path': path, **DASHBOARD_SETTINGS}
+                and item == {'id': item['id'], 'url_path': path, **DASHBOARD_SETTINGS, 'title': initial_title}
                 and not any(other.entry_id != entry.entry_id and other.data.get('managed_dashboard') == path
                             for other in hass.config_entries.async_entries(DOMAIN))):
             await collection.async_delete_item(item['id'])

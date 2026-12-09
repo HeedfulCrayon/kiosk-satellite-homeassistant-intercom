@@ -14,10 +14,11 @@ from homeassistant.components.network import MDNS_TARGET_IP, async_get_source_ip
 from homeassistant.components.zeroconf import async_get_async_instance
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
-from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import config_validation as cv, entity_registry as er
+from homeassistant.helpers.translation import async_get_translations
 
 from .bridge import Bridge, LAN_NETWORKS
-from .const import DO_NOT_DISTURB, DOMAIN, NAME, PLAY_ANNOUNCEMENTS_LIVE, STT_ENTITY, TRANSCRIBE_ANNOUNCEMENTS
+from .const import DO_NOT_DISTURB, DOMAIN, NAME, PLAY_ANNOUNCEMENTS_LIVE, STT_ENTITY
 from .dashboard import ensure_dashboard, remove_dashboard_view
 from .discovery import IdentityCoordinator, KioskDiscovery, safe_admin_origin
 from .mdns import Announcer, announcement
@@ -30,6 +31,15 @@ from .transcript import transcribe_pcm
 _LOGGER = logging.getLogger(__name__)
 MANAGEMENT_PATH = 'kiosk-phone-intercom-manage'
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+PLATFORMS = ['select', 'switch', 'text']
+TRANSCRIPTION_TIMEOUT = 20
+
+
+async def _notification_translations(hass):
+    """Load integration messages using the system language and HA's English fallback."""
+    strings = await async_get_translations(hass, hass.config.language, 'common', {DOMAIN})
+    prefix = f'component.{DOMAIN}.common.'
+    return {key.removeprefix(prefix): value for key, value in strings.items() if key.startswith(prefix)}
 
 
 async def async_setup(hass, config):
@@ -37,6 +47,7 @@ async def async_setup(hass, config):
         StaticPathConfig('/kiosk_phone_intercom/card.js', str(Path(__file__).parent / 'frontend' / 'card.js'), False),
         StaticPathConfig('/kiosk_phone_intercom/management.js', str(Path(__file__).parent / 'frontend' / 'management.js'), False),
         StaticPathConfig('/kiosk_phone_intercom/management.css', str(Path(__file__).parent / 'frontend' / 'management.css'), False),
+        StaticPathConfig('/kiosk_phone_intercom/frontend-translations', str(Path(__file__).parent / 'frontend' / 'translations'), False),
         StaticPathConfig('/kiosk_phone_intercom/icon.png', str(Path(__file__).parent / 'brand' / 'icon.png'), False),
     ])
     for handler in (ws_subscribe, ws_action, ws_audio, ws_talk, ws_call, ws_announcement, ws_management):
@@ -55,9 +66,10 @@ async def async_setup(hass, config):
         data['management_panel_available'] = True
     except Exception:
         _LOGGER.exception('Could not register the virtual kiosk management page')
+        translated = await _notification_translations(hass)
         persistent_notification.async_create(
-            hass, 'The virtual kiosk management page could not be registered. Check Home Assistant logs for a URL conflict.',
-            title='Phone Intercom management', notification_id='kiosk_phone_intercom_management')
+            hass, translated.get('management_error', 'The virtual kiosk management page could not be registered. Check Home Assistant logs for a URL conflict.'),
+            title=translated.get('management_title', 'Phone Intercom management'), notification_id='kiosk_phone_intercom_management')
     return True
 
 
@@ -92,18 +104,37 @@ async def async_get_local_address(hass, selected_network=None):
         ) from exc
 
 
+async def async_migrate_entry(hass, entry):
+    if entry.version != 1:
+        return False
+    if entry.minor_version < 2:
+        data = dict(entry.data)
+        options = dict(entry.options)
+        obsolete = 'transcribe_announcements'
+        # An old selection with transcription off was not consent to send audio.
+        if not options.pop(obsolete, False):
+            data.pop(STT_ENTITY, None)
+        registry = er.async_get(hass)
+        if entity_id := registry.async_get_entity_id('switch', DOMAIN, f'{entry.entry_id}_{obsolete}'):
+            registry.async_remove(entity_id)
+        hass.config_entries.async_update_entry(entry, data=data, options=options, minor_version=2)
+    return True
+
+
 async def async_setup_entry(hass, entry):
     local_ip = await async_get_local_address(hass, entry.data.get('network'))
     if entry.title == 'Kiosk Phone Intercom':
         hass.config_entries.async_update_entry(entry, title=NAME)
     try:
-        await ensure_dashboard(hass, entry)
+        translated = await _notification_translations(hass)
+        await ensure_dashboard(hass, entry, title=translated.get('dashboard_title'))
     except Exception as exc:
         _LOGGER.exception('Could not automatically create the intercom dashboard')
+        translated = await _notification_translations(hass)
         persistent_notification.async_create(
-            hass, 'Could not create the Phone Intercom dashboard or card resource. '
-            'See the integration README for manual setup and the Home Assistant logs for details.',
-            title='Phone Intercom setup', notification_id='kiosk_phone_intercom_dashboard')
+            hass, translated.get('setup_error', 'Could not create the Phone Intercom dashboard or card resource. '
+                                 'See the integration README for manual setup and the Home Assistant logs for details.'),
+            title=translated.get('setup_title', 'Phone Intercom setup'), notification_id='kiosk_phone_intercom_dashboard')
     d = entry.data
     subscribers = {}
     virtual_id = 'phone-' + entry.entry_id.lower()[:20]
@@ -127,36 +158,45 @@ async def async_setup_entry(hass, entry):
         return d['notify_service']  # Existing configurations retain their original action.
 
     async def notify(call):
-        if getattr(call, 'kind', 'call') == 'broadcast' and not bridge.play_announcements_live():
+        if getattr(call, 'kind', 'call') == 'broadcast':
             return
         async with notification_lock:
-            if bridge.call is not call:
+            if bridge.call is not call or call.state != 'ringing':
                 return
-            title, message = notification_text(call)
+            translated = await _notification_translations(hass)
+            if bridge.call is not call or call.state != 'ringing':
+                return
+            title, message = notification_text(call, translated)
             await hass.services.async_call('notify', notification_service(), {
                 'title': title, 'message': message,
-                'data': notification_data(entry, call),
+                'data': notification_data(entry, call, translated),
             }, blocking=True)
 
     async def on_saved(saved):
         text = ''
         entity_id = entry.data.get(STT_ENTITY) or ''
-        if entity_id and entry.options.get(TRANSCRIBE_ANNOUNCEMENTS, False):
+        if entity_id:
             try:
-                text = await transcribe_pcm(hass, entity_id, saved.pcm)
+                async with asyncio.timeout(TRANSCRIPTION_TIMEOUT):
+                    text = await transcribe_pcm(hass, entity_id, saved.pcm)
+            except TimeoutError:
+                _LOGGER.warning('Announcement transcription timed out')
             except Exception:
                 _LOGGER.exception('Could not transcribe an announcement')
             if text:
                 bridge.set_transcript(saved.announcement_id, text)
-        if bridge.play_announcements_live() and not text:
+        if saved.audible:
             return
-        title, message, data = saved_announcement_notification(entry, saved.name, saved.announcement_id, text)
+        translated = await _notification_translations(hass)
+        title, message, data = saved_announcement_notification(entry, saved.name, saved.announcement_id, text, translated)
         async with notification_lock:
             await hass.services.async_call('notify', notification_service(), {
                 'title': title, 'message': message, 'data': data,
             }, blocking=True)
 
     async def clear_notification(call):
+        if getattr(call, 'kind', 'call') == 'broadcast':
+            return
         async with notification_lock:
             await hass.services.async_call('notify', notification_service(), {
                 'message': 'clear_notification',
@@ -204,12 +244,12 @@ async def async_setup_entry(hass, entry):
     remove_listener = hass.bus.async_listen('mobile_app_notification_action', on_notification)
     hass.data[DOMAIN].setdefault('entries', {})[entry.entry_id] = {'bridge': bridge, 'subscribers': subscribers, 'entry': entry,
                                     'announcer': announcer, 'discovery': discovery, 'remove_listener': remove_listener}
-    await hass.config_entries.async_forward_entry_setups(entry, ['text', 'switch'])
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
 async def async_unload_entry(hass, entry):
-    if not await hass.config_entries.async_unload_platforms(entry, ['text', 'switch']):
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
     active = hass.data[DOMAIN].get('entries', {}).pop(entry.entry_id, None)
     if active:

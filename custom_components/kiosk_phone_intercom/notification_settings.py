@@ -18,24 +18,31 @@ def save_option(hass, entry, key, value):
     hass.config_entries.async_update_entry(entry, options={**entry.options, key: value})
 
 
-def notification_text(call):
+def notification_text(call, translations=None):
     """Title and message for a call or a live Announce to all."""
+    translations = translations or {}
     if getattr(call, 'kind', 'call') == 'broadcast':
-        return 'Intercom announcement', f'{call.name} is announcing'
-    return 'Intercom call', f'{call.name} is calling'
+        return (translations.get('announcement_title', 'Intercom announcement'),
+                translations.get('announcement_live_message', '{caller} is announcing').format(caller=call.name))
+    return (translations.get('notification_title', 'Intercom call'),
+            translations.get('notification_message', '{caller} is calling').format(caller=call.name))
 
 
-def saved_announcement_notification(entry, name, announcement_id, text=''):
-    """Notification for an announcement the phone kept instead of playing live."""
+def saved_announcement_notification(entry, name, announcement_id, text='', translations=None):
+    """Notification for a saved announcement, optionally with its transcript."""
+    translations = translations or {}
     path = entry.data.get('dashboard_path', '/lovelace/intercom')
     if text:
-        title, message = f'Announcement from {name}', text
+        # Companion App interprets some exact message bodies as commands.
+        title = translations.get('announcement_transcript_title', 'Announcement from {caller}').format(caller=name)
+        message = translations.get('announcement_transcript_message', 'Transcript: {transcript}').format(transcript=text)
     else:
-        title, message = 'Intercom announcement', f'{name} made an announcement'
+        title = translations.get('announcement_title', 'Intercom announcement')
+        message = translations.get('announcement_saved_message', '{caller} made an announcement').format(caller=name)
     data = {
         'tag': f'kiosk-phone-intercom-{entry.entry_id}-{announcement_id}',
         'clickAction': path,
-        'actions': [{'action': 'URI', 'title': 'Open', 'uri': path}],
+        'actions': [{'action': 'URI', 'title': translations.get('notification_open', 'Open'), 'uri': path}],
     }
     for setting, key in (('notification_channel', 'channel'), ('notification_vibration', 'vibrationPattern')):
         if value := entry.options.get(setting, '').strip():
@@ -45,14 +52,16 @@ def saved_announcement_notification(entry, name, announcement_id, text=''):
     return title, message, data
 
 
-def notification_data(entry, call):
+def notification_data(entry, call, translations=None):
     """Build Companion app data using the latest settings for this phone."""
+    translations = translations or {}
     path = entry.data.get('dashboard_path', '/lovelace/intercom')
-    action_title = 'Dismiss' if getattr(call, 'kind', 'call') == 'broadcast' else 'Decline'
+    action_title = (translations.get('announcement_dismiss', 'Dismiss') if getattr(call, 'kind', 'call') == 'broadcast'
+                    else translations.get('notification_decline', 'Decline'))
     data = {
         'tag': f'kiosk-phone-intercom-{entry.entry_id}-{call.action}',
         'clickAction': path,
-        'actions': [{'action': 'URI', 'title': 'Open', 'uri': path},
+        'actions': [{'action': 'URI', 'title': translations.get('notification_open', 'Open'), 'uri': path},
                     {'action': call.action, 'title': action_title, 'authenticationRequired': True}],
     }
     for setting, key in (('notification_channel', 'channel'), ('notification_vibration', 'vibrationPattern')):

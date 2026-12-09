@@ -52,7 +52,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     if (e.type === 'state') {
       const previous = this._state, previousCaller = this._caller, previousCall = this._callId;
       const previousInviteStatus = this._inviteStatus, previousKind = this._kind;
-      const previousSaved = this._announcements.map(item => `${item.id}:${item.text || ''}`).join('|');
+
       this._state = e.state; this._caller = e.caller; this._callId = e.call_id || '';
       this._inviteStatus = e.invite_status || '';
       this._kind = e.kind || 'call'; this._callerId = e.caller_id || '';
@@ -63,19 +63,20 @@ class KioskPhoneIntercomCard extends HTMLElement {
       // event in between must not drop the microphone just acquired.
       if (e.state === 'idle' && previous !== 'idle' && !this._replying) this._closeAudio();
       if (e.state === 'in_call' && previous !== 'in_call' && this._mode === 'handsfree') this._setTalking(true);
-      // Discovery refreshes must never replace a held push-to-talk button.
-      const savedKey = this._announcements.map(item => `${item.id}:${item.text || ''}`).join('|');
+      // Roster and transcript updates are only shown in idle. Neither should
+      // replace a held push-to-talk button during a call.
       if (e.state === 'idle' || previous !== e.state || previousCaller !== e.caller ||
           previousCall !== this._callId || previousInviteStatus !== this._inviteStatus ||
-          previousKind !== this._kind || previousSaved !== savedKey) this._render();
+          previousKind !== this._kind) this._render();
       if (this._state === 'listening' && this._live !== false) this._ensurePlayback();
     }
   }
   _render() {
     const card = document.createElement('ha-card');
     card.innerHTML = `<style>.box{padding:20px} h2{margin:0 0 12px;font-size:1.2em} .status{margin:10px 0} .kiosk{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0}.kiosk small{display:block;opacity:.75} button{font:inherit;border:0;border-radius:8px;padding:10px 16px;margin:4px 8px 4px 0;background:var(--primary-color);color:var(--text-primary-color)} button.end{background:var(--error-color,#b3261e);color:white} button:disabled{opacity:.5} button.ptt{touch-action:none;user-select:none;-webkit-user-select:none;min-height:55px} button.ptt.active{background:var(--success-color,#16764a);color:white} .error{color:var(--error-color,#b3261e)}</style><div class="box"><h2>Phone intercom</h2><div class="status"></div><div class="buttons"></div><div class="error"></div></div>`;
-    const callStyles = document.createElement('style');
-    callStyles.textContent = `
+    const styles = document.createElement('style');
+    styles.textContent = `
+      .saved-transcript{margin:0 0 12px;color:var(--secondary-text-color);overflow-wrap:anywhere;white-space:pre-wrap}
       .call-focus .box{padding:0 0 20px}
       .call-focus .call-hero{padding:24px 20px 18px;text-align:center;background:color-mix(in srgb,var(--primary-color,#03a9f4) 12%,var(--ha-card-background,var(--card-background-color,#fff)))}
       .call-focus .call-icon{display:flex;align-items:center;justify-content:center;width:52px;height:52px;margin:0 auto 12px;border-radius:50%;background:color-mix(in srgb,var(--primary-color,#03a9f4) 18%,var(--ha-card-background,var(--card-background-color,#fff)));color:var(--primary-color,#03a9f4)}
@@ -90,7 +91,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
       .call-focus details,.call-focus .error{margin:16px 20px 0}
       .call-focus .error:empty{display:none}
     `;
-    card.append(callStyles);
+    card.append(styles);
     const status = card.querySelector('.status');
     status.textContent = ({idle:'Waiting for a kiosk call.', ringing:`${this._caller || 'Kiosk'} is calling.`, calling:`Calling ${this._caller || 'kiosk'}\u2026`, connecting:'Connecting audio\u2026', in_call:'Call connected.'})[this._state] || this._state;
     card.querySelector('.error').textContent = this._error || this._reason || '';
@@ -135,12 +136,18 @@ class KioskPhoneIntercomCard extends HTMLElement {
         const saved = document.createElement('div'); saved.className = 'saved';
         const savedHeading = document.createElement('h3'); savedHeading.textContent = 'Saved announcements'; saved.append(savedHeading);
         for (const item of this._announcements) {
+          const recording = document.createElement('div');
           const row = document.createElement('div'); row.className = 'kiosk';
           const title = document.createElement('div'); title.textContent = `${item.name || 'Kiosk'} · ${item.seconds}s`;
-          if (item.text) { const small = document.createElement('small'); small.textContent = item.text; title.append(small); }
           const play = document.createElement('button'); play.textContent = 'Play'; play.disabled = this._busy;
           play.onclick = () => this._playSaved(item.id);
-          row.append(title, play); saved.append(row);
+          row.append(title, play); recording.append(row);
+          if (item.text) {
+            const transcript = document.createElement('p'); transcript.className = 'saved-transcript';
+            transcript.textContent = item.text;
+            recording.append(transcript);
+          }
+          saved.append(recording);
         }
         box.insertBefore(saved, card.querySelector('.error'));
       }

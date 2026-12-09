@@ -4,6 +4,7 @@ Run from repository root with Home Assistant and aiohttp installed in an isolate
 """
 import asyncio
 import base64
+from io import BytesIO
 import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -11,11 +12,13 @@ import secrets
 import socket
 import tempfile
 from types import SimpleNamespace
+import wave
 
 from aiohttp import ClientSession, web, WSMsgType
 from homeassistant import bootstrap, loader
 from homeassistant.core import HomeAssistant
 from homeassistant.auth.const import GROUP_ID_ADMIN
+from homeassistant.components.stt import SpeechResult, SpeechResultState
 from homeassistant.components.zeroconf.const import DATA_INSTANCE
 from homeassistant.components.zeroconf.models import HaAsyncZeroconf, HaZeroconf
 from zeroconf import IPVersion
@@ -69,9 +72,11 @@ async def main():
         await hass.async_start()
         refresh = await hass.auth.async_create_refresh_token(user, client_id='http://localhost/')
         access = hass.auth.async_create_access_token(refresh)
+        stt_entity = 'stt.intercom_test'
+        hass.states.async_set(stt_entity, 'idle')
         info = {'network':'test-network', 'key':KEY,
                 'notify_entity':'notify.test_phone', 'port':bridge_port,
-                'display_name':'Test Phone', 'user_id':user.id}
+                'display_name':'Test Phone', 'user_id':user.id, 'stt_entity':stt_entity}
         # The real UI uses this REST endpoint; its flow context does not include a user_id.
         async with ClientSession(headers={'Authorization': 'Bearer '+access}) as admin:
             # An unrelated existing dashboard must never be overwritten.
@@ -316,6 +321,51 @@ async def main():
                         pending.remove(msg['id'])
                     await phone.send_json({'id':11,'type':'kiosk_phone_intercom/action','action':'hangup','call_id':call_id})
                     assert (await next_matching(phone,lambda x:x.get('id')==11 and x.get('type')=='result'))['success']
+
+                    # Verify the saved broadcast and its later transcript reach the dashboard
+                    # over real WebSockets; only the speech recognizer is simulated here.
+                    await hass.services.async_call('switch', 'turn_off', {'entity_id': dnd_id}, blocking=True)
+                    for key, action in [('play_announcements_live', 'turn_off'), ('transcribe_announcements', 'turn_on')]:
+                        await hass.services.async_call('switch', action, {'entity_id': setting_id('switch', key)}, blocking=True)
+                    broadcast_pcm = b'\x01\x00\xff\x7f'
+                    received_audio = []
+                    finish_recognition = asyncio.Event()
+                    async def recognize(metadata, stream):
+                        audio = b''.join([chunk async for chunk in stream])
+                        with wave.open(BytesIO(audio), 'rb') as recording:
+                            received_audio.append(recording.readframes(recording.getnframes()))
+                        await finish_recognition.wait()
+                        return SpeechResult('Dinner is ready', SpeechResultState.SUCCESS)
+
+                    engine = SimpleNamespace(supported_languages=['en'], async_process_audio_stream=recognize)
+                    with patch('custom_components.kiosk_phone_intercom.transcript.async_get_speech_to_text_engine', return_value=engine) as lookup:
+                        def broadcast_token():
+                            return issue(KEY, 'broadcast1', 'kiosk123', secrets.token_urlsafe(9))
+
+                        try:
+                            async with session.post(f'http://127.0.0.1:{bridge_port}/api/intercom/call',
+                                json={'call':'broadcast1','kind':'broadcast','from':{'id':'kiosk123','name':'Kitchen','port':kiosk_port}},
+                                headers={'Authorization':'Bearer '+broadcast_token()}) as invite:
+                                assert (await invite.json())['status'] == 'listening'
+                            async with session.ws_connect(f'http://127.0.0.1:{bridge_port}/api/intercom/audio/broadcast1',
+                                                          params={'token':broadcast_token()}) as kiosk:
+                                assert await asyncio.wait_for(kiosk.receive_json(), 5) == {'type':'talk','on':False}
+                                await kiosk.send_bytes(broadcast_pcm)
+                                await kiosk.send_json({'type':'end'})
+                                await asyncio.wait_for(kiosk.receive(), 5)
+                            saved = await next_matching(phone, lambda x: bool(x.get('event', {}).get('announcements')))
+                            recording = saved['event']['announcements'][0]
+                            assert recording['text'] == ''
+                            await phone.send_json({'id':12, 'type':'kiosk_phone_intercom/announcement', 'announcement_id':recording['id']})
+                            result = await next_matching(phone, lambda x:x.get('id')==12 and x.get('type')=='result')
+                            assert result['success'] and base64.b64decode(result['result']['pcm']) == broadcast_pcm
+                        finally:
+                            finish_recognition.set()
+                        update = await next_matching(phone, lambda x: any(item['text'] for item in x.get('event', {}).get('announcements', [])))
+                        assert update['event']['announcements'][0] == {**recording, 'text':'Dinner is ready'}
+                        lookup.assert_called_once_with(hass, stt_entity)
+                        assert received_audio == [broadcast_pcm]
+                    await hass.services.async_call('switch', 'turn_on', {'entity_id': dnd_id}, blocking=True)
             # Simulate a 0.2 upgrade with a previously generated, edited dashboard.
             saved_data = dict(entry.data)
             assert await hass.config_entries.async_unload(entry.entry_id)
@@ -406,7 +456,7 @@ async def main():
             assert path not in hass.data[LOVELACE_DATA].dashboards
             assert (await existing.async_load(False))['views'][0]['title'] == 'Existing view'
             assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
-            print('PASS: setup, dashboard preservation and removal, upgrade, multiple phone routing, calls and audio')
+            print('PASS: setup, dashboard preservation and removal, upgrade, multiple phone routing, calls, audio and broadcast transcription')
         finally:
             if hass.config_entries.async_get_entry(entry.entry_id):
                 await hass.config_entries.async_unload(entry.entry_id)

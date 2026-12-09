@@ -82,6 +82,9 @@ const { JSDOM } = require('jsdom');
   await new Promise(r=>setTimeout(r,0));
   onEvent({type:'state',state:'in_call',caller:'Kitchen',call_id:'call1',kiosks:[{id:'k',name:'Kitchen',status:'ready'}]});
   assert.equal(card.shadowRoot.querySelector('button.ptt'),ptt, 'discovery update must not replace a held button');
+  onEvent({type:'state',state:'in_call',caller:'Kitchen',call_id:'call1',
+    announcements:[{id:'previous',name:'Kitchen',seconds:1,text:'A late transcript'}]});
+  assert.equal(card.shadowRoot.querySelector('button.ptt'),ptt, 'a late transcript must not replace a held button');
   assert.equal(card._talking,true);
   captured.onaudioprocess(audioEvent);
   await new Promise(r=>setTimeout(r,0));
@@ -183,11 +186,29 @@ const { JSDOM } = require('jsdom');
     assert.equal(message.announcement_id, 'saved-1');
     return {pcm: Buffer.from([1, 0, 255, 127]).toString('base64')};
   };
-  onEvent({type:'state', state:'idle', caller:'', call_id:'', kiosks:[{id:'k1', name:'Kitchen', status:'ready'}], announcements:[{id:'saved-1', name:'Kitchen', seconds:1, text:'Dinner is ready'}]});
+  const announcements = [
+    {id:'saved-1', name:'Kitchen', seconds:1, text:''},
+    {id:'saved-2', name:'Office', seconds:2, text:''},
+  ];
+  const idle = {type:'state', state:'idle', caller:'', call_id:'', kiosks:[{id:'k1', name:'Kitchen', status:'ready'}]};
+  onEvent({...idle, announcements});
   assert.match(card.shadowRoot.textContent, /Saved announcements/);
-  assert.match(card.shadowRoot.textContent, /Dinner is ready/);
+  assert.equal(card.shadowRoot.querySelectorAll('.saved button').length, 2);
+  assert.equal(card.shadowRoot.querySelector('.saved p'), null, 'playback is available before transcription');
+
+  const spoken = 'Dinner is ready. <b>Come downstairs!</b>';
+  onEvent({...idle, announcements:[{...announcements[0], text:spoken}, announcements[1]]});
+  const [, transcribed, audioOnly] = card.shadowRoot.querySelector('.saved').children;
+  const play = transcribed.querySelector('button');
+  const transcript = transcribed.querySelector('p');
+  assert.equal(play.textContent, 'Play');
+  assert.equal(transcript?.textContent, spoken, 'show the completed transcript as plain text');
+  assert.ok(play.compareDocumentPosition(transcript) & w.Node.DOCUMENT_POSITION_FOLLOWING,
+    'the transcript follows its own Play button');
+  assert.equal(transcript.querySelector('b'), null, 'transcribed words are not interpreted as HTML');
+  assert.equal(audioOnly.querySelector('p'), null, 'a different recording has no transcript');
   const savedHeard = playbacks;
-  await card.shadowRoot.querySelector('.saved button').onclick();
+  await play.onclick();
   assert.equal(playbacks, savedHeard + 1, 'playing a saved announcement plays its audio');
   hass.callWS = previousCall;
   dom.window.close();

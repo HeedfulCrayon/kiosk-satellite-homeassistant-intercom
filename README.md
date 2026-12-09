@@ -68,9 +68,9 @@ Open the phone's device in **Settings → Devices & services** and turn on **Do 
 
 **Announce to all** on a kiosk includes this phone when the phone is idle and not on Do not disturb. By default the phone plays the audio as it arrives and shows who is speaking. **Dismiss** leaves the announcement. **Reply** calls that kiosk back as a normal call. Nothing said on the phone is sent into the announcement.
 
-**Play announcements live** is a switch on the phone. Turn it off to keep the recording instead of playing it through the dashboard. The notification then says there was an announcement, and the Phone Intercom card lists saved announcements with **Play**. The phone keeps the last five. They remain until that phone integration reloads.
+Turn off the phone's **Play announcements live** switch to get a notification without playing the audio live. Whether or not live playback is on, the Phone Intercom card keeps the last five recordings under **Saved announcements**, each with a **Play** button. They remain until that phone integration reloads.
 
-Whisper is optional. In the integration setup, or when reconfiguring the phone, choose a speech-to-text entity and leave it empty to skip transcription. After one is selected, **Transcribe announcements** appears on the phone and stays off until you turn it on. The notification then carries the transcript. If Whisper cannot take the audio, the notification stays the plain one and the recording can still be played.
+To transcribe announcements, select a speech-to-text entity (such as Whisper) in the phone's integration setup or reconfigure it later. Then turn on the phone's **Transcribe announcements** switch (off by default). When transcription succeeds, the text appears below that recording's **Play** button and is included in the notification. You can play the recording without waiting for a transcript, even if transcription is disabled or fails.
 
 A phone that is already in a call or listening to an announcement answers Busy, so the kiosk skips it and keeps talking to everyone else. Do not disturb answers Do not disturb. The phone tells the kiosk it is done on the audio connection. It does not send the call hang-up that would stop the announcement for the other kiosks.
 

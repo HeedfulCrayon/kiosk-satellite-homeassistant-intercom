@@ -4,7 +4,7 @@
       "stt_entity": {
         "name": "Entité de transcription vocale",
         "state": {
-          "None": "Aucune"
+          "none": "Aucune"
         }
       }
     },

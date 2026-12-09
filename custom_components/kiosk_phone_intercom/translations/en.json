@@ -4,7 +4,7 @@
       "stt_entity": {
         "name": "Speech-to-text entity",
         "state": {
-          "None": "None"
+          "none": "None"
         }
       }
     },

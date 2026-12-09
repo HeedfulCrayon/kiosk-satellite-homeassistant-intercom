@@ -78,7 +78,8 @@ async def test_announcement_settings_use_entity_translations(hass, language, aud
     assert strings[f'component.{DOMAIN}.entity.switch.{switch.translation_key}.name'] == audible_name
     prefix = f'component.{DOMAIN}.entity.select.{select.translation_key}'
     assert strings[f'{prefix}.name'] == provider_name
-    assert select.current_option == NO_PROVIDER
+    # Hassfest requires a lowercase translation key, independent of the display label.
+    assert select.current_option == NO_PROVIDER == 'none'
     assert strings[f'{prefix}.state.{select.current_option}'] == none_label
     assert f'component.{DOMAIN}.entity.switch.transcribe_announcements.name' not in strings
 

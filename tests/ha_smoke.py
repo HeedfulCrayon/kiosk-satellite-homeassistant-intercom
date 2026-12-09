@@ -158,8 +158,8 @@ async def main():
             return registry.async_get_entity_id(domain, 'kiosk_phone_intercom', f'{entry.entry_id}_{key}')
         select_id = setting_id('select', 'stt_entity')
         assert select_id, 'an existing phone must expose a speech-to-text select even without a provider'
-        assert hass.states.get(select_id).state == 'None'
-        assert hass.states.get(select_id).attributes['options'] == ['None', stt_entity]
+        assert hass.states.get(select_id).state == 'none'
+        assert hass.states.get(select_id).attributes['options'] == ['none', stt_entity]
         async with ClientSession(headers={'Authorization': 'Bearer '+access}) as admin:
             form = await open_reconfigure(admin, entry)
             form = await submit_reconfigure(admin, form, {'network':'test-network', 'stt_entity':'stt.missing'}, error='invalid_stt')
@@ -328,7 +328,7 @@ async def main():
                     result=await next_matching(denied,lambda x:x.get('id')==1)
                     assert not result['success'] and result['error']['code']=='unauthorized'
                     for msg_id, service, service_data in (
-                        (2, 'select_option', {'option': 'None'}),
+                        (2, 'select_option', {'option': 'none'}),
                         (3, 'select_first', {}),
                     ):
                         await denied.send_json({'id':msg_id, 'type':'call_service', 'domain':'select',
@@ -423,7 +423,7 @@ async def main():
                     # over real WebSockets; only the speech recognizer is simulated here.
                     hass.states.async_set(next_entity, 'idle')
                     await hass.async_block_till_done()
-                    assert hass.states.get(select_id).attributes['options'] == ['None', stt_entity, next_entity]
+                    assert hass.states.get(select_id).attributes['options'] == ['none', stt_entity, next_entity]
                     original_bridge = hass.data['kiosk_phone_intercom']['entries'][entry.entry_id]['bridge']
 
                     async def select_provider(option):
@@ -502,7 +502,7 @@ async def main():
                         slow.assert_awaited_once()
                     assert [notice['message'] for notice in notifications] == ['Kitchen made an announcement']
 
-                    await select_provider('None')
+                    await select_provider('none')
                     assert entry.data['stt_entity'] == ''
                     notifications.clear()
                     with patch('custom_components.kiosk_phone_intercom.transcribe_pcm', side_effect=AssertionError) as unused:
@@ -514,7 +514,7 @@ async def main():
                     assert [notice['message'] for notice in notifications] == ['Kitchen made an announcement']
                     hass.states.async_remove(next_entity)
                     await hass.async_block_till_done()
-                    assert hass.states.get(select_id).attributes['options'] == ['None', stt_entity]
+                    assert hass.states.get(select_id).attributes['options'] == ['none', stt_entity]
                     await phone.send_json({'id':13, 'type':'kiosk_phone_intercom/announcement', 'announcement_id':recording['id']})
                     result = await next_matching(phone, lambda x:x.get('id')==13 and x.get('type')=='result')
                     assert result['success'] and base64.b64decode(result['result']['pcm']) == broadcast_pcm
@@ -531,7 +531,7 @@ async def main():
                 assert await hass.config_entries.async_setup(entry.entry_id)
                 assert not registry.async_get(legacy_toggle.entity_id)
                 assert entry.minor_version == 2 and 'transcribe_announcements' not in entry.options
-                expected_provider = stt_entity if previously_enabled else 'None'
+                expected_provider = stt_entity if previously_enabled else 'none'
                 assert hass.states.get(select_id).state == expected_provider
             await hass.services.async_call('select', 'select_option',
                 {'entity_id': select_id, 'option': stt_entity}, blocking=True, context=Context(user_id=user.id))
@@ -560,7 +560,7 @@ async def main():
                 # The UI omits the optional field when the entity picker is cleared.
                 await submit_reconfigure(admin, form, {'network':'other-network'})
             assert entry.data['stt_entity'] == ''
-            assert hass.states.get(select_id).state == 'None'
+            assert hass.states.get(select_id).state == 'none'
             assert entry.data['network'] == 'other-network' and entry.data['key'] == KEY
             assert entry.state.value == 'loaded'
             # Simulate updating a 0.1.x entry in place. Existing peer fields are

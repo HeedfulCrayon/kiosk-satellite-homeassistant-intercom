@@ -8,7 +8,7 @@ from homeassistant.helpers.event import async_track_state_added_domain, async_tr
 from .const import STT_ENTITY
 from .notification_settings import device_info
 
-NO_PROVIDER = 'None'
+NO_PROVIDER = 'none'
 
 
 async def async_setup_entry(hass, entry, async_add_entities):

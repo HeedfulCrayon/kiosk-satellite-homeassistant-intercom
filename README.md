@@ -80,6 +80,10 @@ The intercom carries audio only. It is not a background calling service, and not
 - **You can't be heard:** Allow microphone access, keep the intercom view open, and hold the talk button or switch to hands-free. Check the kiosk's microphone and talk settings too.
 - **The dashboard doesn't appear.** Check Home Assistant's notifications for a Phone Intercom setup message. If you manage Lovelace resources in YAML, add `/kiosk_phone_intercom/card.js` to your existing `lovelace.resources` list with `type: module`, reload the resources, then reload the integration. To restore a card on an existing phone view, add a Manual card with `type: custom:kiosk-phone-intercom-card`. If the same user has several phones, set the card's `entry_id` to the value in that phone's management page URL.
 
+## Development demo
+
+To try a checked-out PR in a temporary Home Assistant instance and record the setup for review, see the [local demo recorder](tools/demo/README.md). No GitHub Actions workflow is required.
+
 ## About Kiosk Satellite
 
 [Kiosk Satellite](https://github.com/jxlarrea/kiosk-satellite) is the project that provides the kiosk intercom this integration connects to. This integration is a separate project and is not endorsed by the Kiosk Satellite author.

@@ -30,6 +30,7 @@ from .transcript import transcribe_pcm
 _LOGGER = logging.getLogger(__name__)
 MANAGEMENT_PATH = 'kiosk-phone-intercom-manage'
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+PLATFORMS = ['select', 'switch', 'text']
 
 
 async def async_setup(hass, config):
@@ -204,12 +205,12 @@ async def async_setup_entry(hass, entry):
     remove_listener = hass.bus.async_listen('mobile_app_notification_action', on_notification)
     hass.data[DOMAIN].setdefault('entries', {})[entry.entry_id] = {'bridge': bridge, 'subscribers': subscribers, 'entry': entry,
                                     'announcer': announcer, 'discovery': discovery, 'remove_listener': remove_listener}
-    await hass.config_entries.async_forward_entry_setups(entry, ['text', 'switch'])
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
 async def async_unload_entry(hass, entry):
-    if not await hass.config_entries.async_unload_platforms(entry, ['text', 'switch']):
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
     active = hass.data[DOMAIN].get('entries', {}).pop(entry.entry_id, None)
     if active:

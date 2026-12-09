@@ -70,7 +70,7 @@ Open the phone's device in **Settings → Devices & services** and turn on **Do 
 
 Turn off the phone's **Play announcements live** switch to get a notification without playing the audio live. Whether or not live playback is on, the Phone Intercom card keeps the last five recordings under **Saved announcements**, each with a **Play** button. They remain until that phone integration reloads.
 
-To transcribe announcements, select a **Speech-to-text entity** (such as Whisper) during setup. To add, change, or clear it later, go to **Settings → Devices & services → Kiosk Satellite HomeAssistant Intercom**, open the phone entry's **⋮** menu, and choose **Reconfigure**. Saving a change reloads that phone and clears its saved recordings.
+Choose a **Speech-to-text entity** (such as Whisper) during setup or from the phone's device page in **Settings → Devices & services → Kiosk Satellite HomeAssistant Intercom**. A Home Assistant administrator can use the **Speech-to-text entity** dropdown under **Configuration** to choose an `stt.*` entity or select **None**. Changes apply to new transcriptions without reloading the phone or clearing saved recordings.
 
 On the phone's device page, turn on **Transcribe announcements** (off by default). When transcription succeeds, the text appears below that recording's **Play** button and is included in the notification. You can play the recording without waiting for a transcript, even if transcription is disabled or fails.
 

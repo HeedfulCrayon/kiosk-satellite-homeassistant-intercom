@@ -17,7 +17,8 @@ import wave
 from aiohttp import ClientSession, web, WSMsgType
 from homeassistant import bootstrap, loader
 from homeassistant.core import HomeAssistant
-from homeassistant.auth.const import GROUP_ID_ADMIN
+from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
+from homeassistant.core import Context
 from homeassistant.components.stt import SpeechResult, SpeechResultState
 from homeassistant.components.zeroconf.const import DATA_INSTANCE
 from homeassistant.components.zeroconf.models import HaAsyncZeroconf, HaZeroconf
@@ -74,6 +75,7 @@ async def main():
         access = hass.auth.async_create_access_token(refresh)
         stt_entity = 'stt.intercom_test'
         hass.states.async_set(stt_entity, 'idle')
+        next_entity = 'stt.next_intercom_test'
         info = {'network':'test-network', 'key':KEY,
                 'notify_entity':'notify.test_phone', 'port':bridge_port,
                 'display_name':'Test Phone', 'user_id':user.id}
@@ -145,12 +147,16 @@ async def main():
         registry = er.async_get(hass)
         def setting_id(domain, key):
             return registry.async_get_entity_id(domain, 'kiosk_phone_intercom', f'{entry.entry_id}_{key}')
-        assert not setting_id('switch', 'transcribe_announcements')
+        select_id = setting_id('select', 'stt_entity')
+        assert select_id, 'an existing phone must expose a speech-to-text select even without a provider'
+        assert hass.states.get(select_id).state == 'None'
+        assert hass.states.get(select_id).attributes['options'] == ['None', stt_entity]
         async with ClientSession(headers={'Authorization': 'Bearer '+access}) as admin:
             form = await open_reconfigure(admin, entry)
             form = await submit_reconfigure(admin, form, {'network':'test-network', 'stt_entity':'stt.missing'}, error='invalid_stt')
             await submit_reconfigure(admin, form, {'network':'test-network', 'stt_entity':stt_entity})
         assert entry.data['stt_entity'] == stt_entity and entry.state.value == 'loaded'
+        assert hass.states.get(select_id).state == stt_entity
         transcription_switch = setting_id('switch', 'transcribe_announcements')
         assert transcription_switch and hass.states.get(transcription_switch).state == 'off'
         channel_id = setting_id('text', 'notification_channel')
@@ -255,7 +261,7 @@ async def main():
                     assert result['success'], result
                     assert result['result']['name'] == 'Test Phone'
                     assert result['result']['kiosks'][0]['origin'] == f'http://127.0.0.1:{kiosk_port}'
-                other=await hass.auth.async_create_user('Other user')
+                other=await hass.auth.async_create_user('Other user', group_ids=[GROUP_ID_USER])
                 other_refresh=await hass.auth.async_create_refresh_token(other,client_id='http://localhost/')
                 other_token=hass.auth.async_create_access_token(other_refresh)
                 async with session.ws_connect(f'http://127.0.0.1:{ha_port}/api/websocket') as denied:
@@ -264,6 +270,15 @@ async def main():
                     await denied.send_json({'id':1,'type':'kiosk_phone_intercom/management'})
                     result=await next_matching(denied,lambda x:x.get('id')==1)
                     assert not result['success'] and result['error']['code']=='unauthorized'
+                    for msg_id, service, service_data in (
+                        (2, 'select_option', {'option': 'None'}),
+                        (3, 'select_first', {}),
+                    ):
+                        await denied.send_json({'id':msg_id, 'type':'call_service', 'domain':'select',
+                            'service':service, 'target':{'entity_id':select_id}, 'service_data':service_data})
+                        result = await next_matching(denied, lambda x:x.get('id') == msg_id)
+                        assert not result['success'] and result['error']['message'] == 'Unauthorized', result
+                        assert hass.states.get(select_id).state == stt_entity
                 async with session.ws_connect(f'http://127.0.0.1:{ha_port}/api/websocket') as phone:
                     assert (await phone.receive_json())['type']=='auth_required'
                     await phone.send_json({'type':'auth','access_token':access})
@@ -349,6 +364,19 @@ async def main():
 
                     # Verify the saved broadcast and its later transcript reach the dashboard
                     # over real WebSockets; only the speech recognizer is simulated here.
+                    hass.states.async_set(next_entity, 'idle')
+                    await hass.async_block_till_done()
+                    assert hass.states.get(select_id).attributes['options'] == ['None', stt_entity, next_entity]
+                    original_bridge = hass.data['kiosk_phone_intercom']['entries'][entry.entry_id]['bridge']
+
+                    async def select_provider(option):
+                        await hass.services.async_call('select', 'select_option',
+                            {'entity_id': select_id, 'option': option}, blocking=True, context=Context(user_id=user.id))
+                        await hass.async_block_till_done()
+                        assert hass.states.get(select_id).state == option
+                        assert hass.data['kiosk_phone_intercom']['entries'][entry.entry_id]['bridge'] is original_bridge
+
+                    await select_provider(next_entity)
                     await hass.services.async_call('switch', 'turn_off', {'entity_id': dnd_id}, blocking=True)
                     for key, action in [('play_announcements_live', 'turn_off'), ('transcribe_announcements', 'turn_on')]:
                         await hass.services.async_call('switch', action, {'entity_id': setting_id('switch', key)}, blocking=True)
@@ -388,8 +416,17 @@ async def main():
                             finish_recognition.set()
                         update = await next_matching(phone, lambda x: any(item['text'] for item in x.get('event', {}).get('announcements', [])))
                         assert update['event']['announcements'][0] == {**recording, 'text':'Dinner is ready'}
-                        lookup.assert_called_once_with(hass, stt_entity)
+                        lookup.assert_called_once_with(hass, next_entity)
                         assert received_audio == [broadcast_pcm]
+                    await select_provider('None')
+                    assert entry.data['stt_entity'] == ''
+                    hass.states.async_remove(next_entity)
+                    await hass.async_block_till_done()
+                    assert hass.states.get(select_id).attributes['options'] == ['None', stt_entity]
+                    await phone.send_json({'id':13, 'type':'kiosk_phone_intercom/announcement', 'announcement_id':recording['id']})
+                    result = await next_matching(phone, lambda x:x.get('id')==13 and x.get('type')=='result')
+                    assert result['success'] and base64.b64decode(result['result']['pcm']) == broadcast_pcm
+                    await select_provider(stt_entity)
                     await hass.services.async_call('switch', 'turn_on', {'entity_id': dnd_id}, blocking=True)
             # Simulate a 0.2 upgrade with a previously generated, edited dashboard.
             saved_data = dict(entry.data)
@@ -402,9 +439,9 @@ async def main():
             assert hass.states.get(vibration_id).state == '0, 500'
             assert hass.states.get(persistent_id).state == 'on'
             assert hass.states.get(dnd_id).state == 'on'
+            assert hass.states.get(select_id).state == stt_entity
             assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
             # Change and clear the provider through the same Home Assistant form.
-            next_entity = 'stt.next_intercom_test'
             hass.states.async_set(next_entity, 'idle')
             async with ClientSession(headers={'Authorization': 'Bearer '+access}) as admin:
                 form = await open_reconfigure(admin, entry)
@@ -416,8 +453,7 @@ async def main():
                 # The UI omits the optional field when the entity picker is cleared.
                 await submit_reconfigure(admin, form, {'network':'other-network'})
             assert entry.data['stt_entity'] == ''
-            switch_state = hass.states.get(transcription_switch)
-            assert switch_state is None or switch_state.state == 'unavailable', switch_state
+            assert hass.states.get(select_id).state == 'None'
             assert entry.data['network'] == 'other-network' and entry.data['key'] == KEY
             assert entry.state.value == 'loaded'
             # Simulate updating a 0.1.x entry in place. Existing peer fields are

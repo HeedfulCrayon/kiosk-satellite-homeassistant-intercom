@@ -3,15 +3,14 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 
-from .const import DO_NOT_DISTURB, PLAY_ANNOUNCEMENTS_LIVE, STT_ENTITY, TRANSCRIBE_ANNOUNCEMENTS
+from .const import DO_NOT_DISTURB, PLAY_ANNOUNCEMENTS_LIVE, TRANSCRIBE_ANNOUNCEMENTS
 from .notification_settings import STICKY, device_info, save_option
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
     entities = [DoNotDisturbSwitch(entry), PersistentNotificationSwitch(entry),
-                IntercomEncryptionSwitch(entry), PlayAnnouncementsLiveSwitch(entry)]
-    if entry.data.get(STT_ENTITY):
-        entities.append(TranscribeAnnouncementsSwitch(entry))
+                IntercomEncryptionSwitch(entry), PlayAnnouncementsLiveSwitch(entry),
+                TranscribeAnnouncementsSwitch(entry)]
     async_add_entities(entities)
 
 

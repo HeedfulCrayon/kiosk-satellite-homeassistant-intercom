@@ -1,5 +1,10 @@
 {
   "entity": {
+    "select": {
+      "stt_entity": {
+        "name": "Speech-to-text entity"
+      }
+    },
     "switch": {
       "do_not_disturb": {
         "name": "Do not disturb"
@@ -10,7 +15,7 @@
     "step": {
       "user": {
         "title": "Kiosk Satellite HomeAssistant Intercom",
-        "description": "Select the Home Assistant user and enter the shared intercom key. If multiple networks are enabled, choose the one your kiosks can reach. You can select a speech-to-text entity now or add one later using Reconfigure.",
+        "description": "Select the Home Assistant user and enter the shared intercom key. If multiple networks are enabled, choose the one your kiosks can reach. You can also choose a speech-to-text entity later from the phone's device page.",
         "data": {
           "key": "Shared intercom key",
           "port": "LAN listener port",

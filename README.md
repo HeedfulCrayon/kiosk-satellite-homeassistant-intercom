@@ -22,7 +22,7 @@ The integration adds a virtual phone to your Kiosk Satellite intercom and create
 
 - Home Assistant 2026.11.0 or newer.
 - One or more devices running [Kiosk Satellite](https://github.com/jxlarrea/kiosk-satellite), with its intercom enabled.
-- An Android phone with the Home Assistant Companion app, notifications enabled, and a Home Assistant account.
+- An iPhone or Android phone with the Home Assistant Companion app, notifications enabled, and a Home Assistant account.
 - A shared intercom key configured on your kiosks.
 
 **Privacy:** Enable **Encrypt intercom communications** in the integration and **Encrypt communications** on every participating kiosk to protect kiosk signaling and audio with TLS. Like Kiosk Satellite, peers accept self-signed certificates without verifying their identity; the shared intercom key authenticates call requests, but TLS does not protect against an active network attacker impersonating a peer. Discovery is unencrypted. The connection between your phone and Home Assistant uses your Home Assistant connection settings.
@@ -80,7 +80,9 @@ A phone that is already in a call or listening to an announcement answers Busy, 
 
 The interface supports English and French and follows the language selected in Home Assistant. Call and announcement notifications use Home Assistant’s system language; unsupported languages fall back to English.
 
-In **Settings → Devices & services**, open a phone's integration and its device to change its configuration entities. **Notification channel** selects an Android Companion app notification channel; leave it empty for the default. **Notification vibration pattern** accepts comma-separated durations in milliseconds, alternating off and on (for example, `0, 500, 200, 500`). Leave it empty to use the channel's existing setting. **Keep call notification until call ends** makes the notification persistent and keeps it visible when tapped; the integration sends a clear command when the call ends. Settings apply to subsequent calls and are independent for each phone.
+Tap a call or text announcement notification on iPhone or Android to open that phone's intercom dashboard. Incoming-call notifications also offer **Open** and **Decline** actions. The integration asks the Companion app to clear a call notification when it is no longer needed; iOS may only clear it if the Companion app was used recently.
+
+On Android, open the phone's intercom device in **Settings → Devices & services** to set its notification options. **Notification channel** selects an Android Companion app channel; leave it empty for the default. **Notification vibration pattern** accepts comma-separated durations in milliseconds, alternating off and on (for example, `0, 500, 200, 500`). Leave it empty to use the channel's existing setting. **Keep call notification until call ends** makes the Android notification persistent and keeps it visible when tapped. These settings apply to subsequent calls, are independent for each phone, and do not change iOS notification behavior.
 
 Android controls notification sounds in the phone's Companion app notification-channel settings, where you can select a sound for the chosen channel. On Android 8 and later, a channel's initial vibration pattern is retained by Android; change it in the phone's channel settings or choose a new channel if needed. Android 14 and later may allow persistent notifications to be dismissed manually. Delivery and clearing depend on the Companion app and the device. See the [Companion notification documentation](https://companion.home-assistant.io/docs/notifications/notifications-basic/) and [sound settings](https://companion.home-assistant.io/docs/notifications/notification-sounds/).
 

@@ -15,7 +15,8 @@ from zipfile import ZipFile
 
 COMPONENT = Path('custom_components/kiosk_phone_intercom')
 TOOLS = Path(__file__).resolve().parent
-SCENARIO_NAMES = ('setup', 'announcements')
+SPEECH_SCENARIOS = ('announcements', 'announcement-controls')
+SCENARIO_NAMES = ('setup', *SPEECH_SCENARIOS)
 
 # Isolate the demo LAN, not the filesystem. Only run trusted source code.
 PRIVATE_LAN = '''
@@ -72,7 +73,7 @@ def check_prerequisites(scenario):
     if not ((3, 14, 2) <= sys.version_info[:3] < (3, 15)) or not __debug__:
         raise DemoError('Use Python 3.14.2 or newer in the 3.14 series with assertions enabled.')
     required = ['git', 'ip', 'unshare', 'ffmpeg', 'ffprobe', 'pulseaudio', 'pactl', 'Xvfb', 'xauth']
-    if scenario == 'announcements':
+    if scenario in SPEECH_SCENARIOS:
         required.append('espeak-ng')
     missing = [tool for tool in required if not shutil.which(tool)]
     if missing:
@@ -155,7 +156,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkout', type=Path, default=Path.cwd(), help='local Git worktree to demo (default: cwd)')
     parser.add_argument('--scenario', default='setup', choices=SCENARIO_NAMES,
-                        help='baseline setup (default) or live/dismiss/save/replay walkthrough')
+                        help='baseline setup (default), live/replay, or live/replay with icon controls')
     parser.add_argument('--output-dir', type=Path, default=TOOLS.parents[1] / '.demo-runs',
                         help='directory to hold private per-run output (default: .demo-runs in this checkout)')
     options = parser.parse_args()
@@ -177,7 +178,7 @@ def main():
         ], cwd=run, env=env, check=True)
         movie = run / 'capture.mp4'
         verify_video(movie)
-        if options.scenario == 'announcements':
+        if options.scenario in SPEECH_SCENARIOS:
             windows = run / 'audio-windows.json'
             try:
                 audio_windows = json.loads(windows.read_text(encoding='utf-8'))

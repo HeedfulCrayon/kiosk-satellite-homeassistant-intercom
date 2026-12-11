@@ -205,7 +205,7 @@ const { JSDOM } = require('jsdom');
   ];
   const idle = {type:'state', state:'idle', caller:'', call_id:'', kiosks:[{id:'k1', name:'Kitchen', status:'ready'}]};
   const savedButtons = () => [...card.shadowRoot.querySelectorAll('.saved button')];
-  const replayState = () => savedButtons().map(b => [b.textContent, b.disabled]);
+  const replayState = () => savedButtons().map(b => [b.getAttribute('aria-label'), b.disabled]);
   onEvent({...idle, audible_announcements:false, announcements:[announcements[0]]});
   const replayIds = [];
   hass.callWS = async message => {
@@ -213,7 +213,7 @@ const { JSDOM } = require('jsdom');
     return {pcm: Buffer.alloc(8196).toString('base64')};
   };
   await savedButtons()[0].onclick();
-  assert.deepEqual(replayState(), [['Playing…', true]]);
+  assert.deepEqual(replayState(), [['Stop', false]]);
   for (const stoppedState of ['interrupted', 'suspended']) {
     const pausedContext = card._audio.ctx;
     pausedContext.state = stoppedState;
@@ -225,7 +225,7 @@ const { JSDOM } = require('jsdom');
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(pausedContext.state, 'closed', 'retry stops the old replay');
     assert.equal(playbacks, beforeRetry + 2, 'retry schedules every chunk from the beginning');
-    assert.deepEqual(replayState(), [['Playing…', true]]);
+    assert.deepEqual(replayState(), [['Stop', false]]);
   }
   assert.deepEqual(replayIds, ['saved-1', 'saved-1', 'saved-1'], 'each retry fetches the same recording again');
   sources.at(-1).onended();
@@ -239,7 +239,9 @@ const { JSDOM } = require('jsdom');
   const [, transcribed, audioOnly] = card.shadowRoot.querySelector('.saved').children;
   const play = transcribed.querySelector('button');
   const transcript = transcribed.querySelector('p');
-  assert.equal(play.textContent, 'Play');
+  assert.equal(play.textContent, '', 'Play is shown as an icon, not visible text');
+  assert.equal(play.querySelector('ha-icon')?.getAttribute('icon'), 'mdi:play');
+  assert.equal(play.querySelector('ha-icon')?.getAttribute('aria-hidden'), 'true');
   assert.equal(transcript?.textContent, spoken, 'show the completed transcript as plain text');
   assert.ok(play.compareDocumentPosition(transcript) & w.Node.DOCUMENT_POSITION_FOLLOWING,
     'the transcript follows its own Play button');
@@ -263,9 +265,10 @@ const { JSDOM } = require('jsdom');
   pendingReplay.get('saved-2')({pcm: Buffer.alloc(8196).toString('base64')});
   await secondReplay;
   assert.equal(playbacks, savedHeard + 2, 'playing a saved announcement schedules its audio');
-  assert.deepEqual(replayState(), [['Play', false], ['Playing…', true]]);
+  assert.deepEqual(replayState(), [['Play', false], ['Stop', false]]);
+  assert.equal(savedButtons()[1].querySelector('ha-icon')?.getAttribute('icon'), 'mdi:stop');
   sources.at(-2).onended?.();
-  assert.deepEqual(replayState(), [['Play', false], ['Playing…', true]], 'intermediate audio chunks do not reset the row');
+  assert.deepEqual(replayState(), [['Play', false], ['Stop', false]], 'intermediate audio chunks do not reset the row');
   sources.at(-1).onended?.();
   assert.deepEqual(replayState(), [['Play', false], ['Play', false]], 'the row resets when its audio finishes');
 
@@ -280,15 +283,40 @@ const { JSDOM } = require('jsdom');
   assert.ok(savedButtons()[0] === playingButton, 'the finished button is updated in place');
   assert.deepEqual(replayState(), [['Play', false], ['Play', false]], 'the current first button resets after the snapshot');
 
+  await savedButtons()[0].onclick();
+  const stoppedReplay = card._audio.ctx;
+  const stoppedSource = sources.at(-1);
+  const stop = savedButtons()[0];
+  stop.focus();
+  // WebAudio can suspend before delivering statechange, while the button still says Stop.
+  stoppedReplay.state = 'suspended';
+  assert.deepEqual(replayState(), [['Stop', false], ['Play', false]]);
+  let stopRequests = 0;
+  hass.callWS = async () => {
+    stopRequests++;
+    return {pcm: Buffer.alloc(4).toString('base64')};
+  };
+  stop.click();
+  assert.equal(stoppedReplay.state, 'closed', 'clicking Stop stops the saved audio');
+  assert.deepEqual(replayState(), [['Play', false], ['Play', false]], 'displayed Stop must not restart suspended audio');
+  assert.equal(card.shadowRoot.activeElement, savedButtons()[0], 'focus stays on the same row after stopping');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(stopRequests, 0, 'Stop does not request another replay');
+  stoppedSource.onended?.();
+  assert.deepEqual(replayState(), [['Play', false], ['Play', false]], 'a stopped source cannot restore Stop');
+
   // A long replay must not block or get mistaken for a new live broadcast.
   hass.callWS = async () => ({pcm: Buffer.alloc(160000).toString('base64')});
   await savedButtons()[0].onclick();
   const supersededContext = card._audio.ctx;
   const supersededSource = sources.at(-1);
+  stop.click();
+  assert.equal(supersededContext.state, 'running', 'stale Stop cannot stop a new replay of the same recording');
   await savedButtons()[1].onclick();
   assert.equal(supersededContext.state, 'closed', 'switching recordings stops the previous replay');
   supersededSource.onended?.();
-  assert.deepEqual(replayState(), [['Play', false], ['Playing…', true]], 'a stale end cannot reset the current row');
+  assert.deepEqual(replayState(), [['Play', false], ['Stop', false]], 'a stale end cannot reset the current row');
+  const liveStaleStop = savedButtons()[1];
   const replayContext = card._audio.ctx;
   const beforeLive = playbacks;
   const firstLive = {type:'state', state:'listening', caller:'Kitchen', call_id:'first-live', kind:'broadcast'};
@@ -300,6 +328,8 @@ const { JSDOM } = require('jsdom');
   assert.equal(playbacks, beforeLive + 1, 'new live audio does not share the replay queue');
 
   const liveContext = card._audio.ctx;
+  liveStaleStop.click();
+  assert.equal(liveContext.state, 'running', 'stale Stop cannot stop live audio');
   liveContext.state = 'interrupted';
   liveContext.onstatechange?.();
   assert.match(card.shadowRoot.textContent, /Enable announcement audio/);

@@ -61,7 +61,7 @@
   "Saved announcements": "Annonces enregistrées",
   "{caller} · {seconds}s": "{caller} · {seconds}\u00a0s",
   "Play": "Écouter",
-  "Playing…": "Lecture en cours…",
+  "Stop": "Arrêter",
   "Announcement audio requires a secure HTTPS connection.": "L’audio des annonces nécessite une connexion HTTPS sécurisée.",
   "This browser does not support announcement audio.": "Ce navigateur ne prend pas en charge le son des annonces.",
   "No announcement to reply to": "Aucune annonce à laquelle répondre",

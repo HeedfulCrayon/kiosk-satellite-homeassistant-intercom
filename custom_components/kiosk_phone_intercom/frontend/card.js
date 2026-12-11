@@ -136,13 +136,15 @@ class KioskPhoneIntercomCard extends HTMLElement {
       if (this._state === 'listening' && this._live !== false) this._ensurePlayback();
     }
   }
-  _render() {
+  _render(focusSavedId) {
     if (this._savedReplay) this._savedReplay.button = null;
+    let savedFocus;
     const card = document.createElement('ha-card');
     card.innerHTML = `<style>.box{padding:20px} h2{margin:0 0 12px;font-size:1.2em} .status{margin:10px 0} .kiosk{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0}.kiosk small{display:block;opacity:.75} button{font:inherit;border:0;border-radius:8px;padding:10px 16px;margin:4px 8px 4px 0;background:var(--primary-color);color:var(--text-primary-color)} button.end{background:var(--error-color,#b3261e);color:white} button:disabled{opacity:.5} button.ptt{touch-action:none;user-select:none;-webkit-user-select:none;min-height:55px} button.ptt.active{background:var(--success-color,#16764a);color:white} .error{color:var(--error-color,#b3261e)}</style><div class="box"><h2></h2><div class="status"></div><div class="buttons"></div><div class="error"></div></div>`;
     const callStyles = document.createElement('style');
     callStyles.textContent = `
       .saved-transcript{margin:0 0 12px;color:var(--secondary-text-color);overflow-wrap:anywhere;white-space:pre-wrap}
+      button.saved-play{display:inline-grid;place-items:center;min-width:44px;min-height:44px;padding:8px;flex-shrink:0}
       button.enable-audio{font-size:.9em;padding:6px 10px;color:var(--primary-text-color);background:var(--secondary-background-color,#e9edef)}
       .call-focus .box{padding:0 0 20px}
       .call-focus .call-hero{padding:24px 20px 18px;text-align:center;background:color-mix(in srgb,var(--primary-color,#03a9f4) 12%,var(--ha-card-background,var(--card-background-color,#fff)))}
@@ -218,9 +220,10 @@ class KioskPhoneIntercomCard extends HTMLElement {
           title.textContent = this._t('{caller} \u00b7 {seconds}s', {caller:item.name || this._t('Kiosk'), seconds:item.seconds});
           const replay = this._savedReplay?.id === item.id ? this._savedReplay : null;
           const play = document.createElement('button');
+          play.type = 'button'; play.className = 'saved-play';
           if (replay) replay.button = play;
-          this._updateSavedReplayButton(play, replay);
-          play.onclick = () => this._playSaved(item.id);
+          if (item.id === focusSavedId) savedFocus = play;
+          this._updateSavedReplayButton(play, item.id, replay);
           row.append(title, play); recording.append(row);
           if (item.text) {
             const transcript = document.createElement('p'); transcript.className = 'saved-transcript';
@@ -280,6 +283,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
       details.append(summary, report); box.append(details);
     }
     this.shadowRoot.replaceChildren(card);
+    savedFocus?.focus();
     this._updateDiagnostics(true);
   }
   _setTalking(on) {
@@ -474,15 +478,30 @@ class KioskPhoneIntercomCard extends HTMLElement {
   _isSavedReplayPlaying(replay) {
     return !!replay?.playing && this._audio?.ctx?.state === 'running';
   }
-  _updateSavedReplayButton(button, replay) {
+  _updateSavedReplayButton(button, id, replay) {
     const playing = this._isSavedReplayPlaying(replay);
-    button.textContent = this._t(replay?.pending ? 'Loading\u2026' : playing ? 'Playing\u2026' : 'Play');
-    button.disabled = this._busy || !!replay?.pending || playing;
+    const label = this._t(replay?.pending ? 'Loading\u2026' : playing ? 'Stop' : 'Play');
+    const icon = document.createElement('ha-icon');
+    icon.setAttribute('icon', replay?.pending ? 'mdi:progress-clock' : playing ? 'mdi:stop' : 'mdi:play');
+    icon.setAttribute('aria-hidden', 'true');
+    button.replaceChildren(icon);
+    button.setAttribute('aria-label', label);
+    button.title = label;
+    button.disabled = this._busy || !!replay?.pending;
+    // Honor the displayed action even if the audio state changes before the next update.
+    button.onclick = playing ? () => this._stopSaved(replay) : () => this._playSaved(id);
+  }
+  _stopSaved(request) {
+    if (this._state !== 'idle' || this._busy || this._savedReplay !== request) return;
+    const focusSavedId = this.shadowRoot.activeElement === request.button ? request.id : undefined;
+    this._closeAudio();
+    this._render(focusSavedId);
   }
   async _playSaved(id) {
-    if (this._state !== 'idle' || (this._savedReplay?.id === id &&
-        (this._savedReplay.pending || this._isSavedReplayPlaying(this._savedReplay)))) return;
-    if (this._savedReplay) this._closeAudio();
+    if (this._state !== 'idle' || this._busy) return;
+    const current = this._savedReplay;
+    if (current?.id === id && current.pending) return;
+    if (current) this._closeAudio();
     const request = this._savedReplay = {id, pending:true};
     this._error = ''; this._render();
     try {
@@ -501,7 +520,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
         lastSource.onended = () => {
           if (this._savedReplay !== request) return;
           request.playing = false;
-          if (request.button) this._updateSavedReplayButton(request.button, request);
+          if (request.button) this._updateSavedReplayButton(request.button, request.id, request);
         };
       }
     } catch(e) {

@@ -22,7 +22,7 @@ def speech(text):
                           input=wav, stdout=subprocess.PIPE, check=True).stdout
 
 
-async def announcements(page, instance, entry, dash, card, mark_audio):
+async def announcements(page, instance, entry, dash, card, mark_audio, *, verify_controls=False):
     from homeassistant.helpers import entity_registry as er
 
     live_pcm, saved_pcm = await asyncio.gather(
@@ -77,9 +77,24 @@ async def announcements(page, instance, entry, dash, card, mark_audio):
     await expect(card.get_by_role('heading', name='Saved announcements')).to_be_visible()
     await caption(page, '4. Under Saved announcements, press Play to listen', 1.65)
     print('Announcement: replay', flush=True)
+    play = card.get_by_role('button', name='Play', exact=True)
+    if verify_controls:
+        await expect(play).to_have_count(2)
+        await expect(play.last.locator('ha-icon[icon="mdi:play"]')).to_be_visible()
     replay_start = time.monotonic()
-    await card.get_by_role('button', name='Play', exact=True).last.click()
-    await caption(page, 'Replaying the saved audio from Kitchen Kiosk', 5.3)
+    await play.last.click()
+    if verify_controls:
+        stop = card.get_by_role('button', name='Stop', exact=True)
+        await expect(stop.locator('ha-icon[icon="mdi:stop"]')).to_be_visible()
+        await expect(play).to_be_enabled()
+        await caption(page, 'Only the playing row shows the Stop square', 1.8)
+        await stop.click()
+        await expect(play).to_have_count(2)
+        await expect(play.last.locator('ha-icon[icon="mdi:play"]')).to_be_visible()
+        await caption(page, 'Stopped · the row shows the Play triangle again', 1.5)
+        print('Verified Play and Stop icons on the selected row', flush=True)
+    else:
+        await caption(page, 'Replaying the saved audio from Kitchen Kiosk', 5.3)
     mark_audio('replay', replay_start)
     status = (await card.locator('.error').inner_text()).strip()
     assert status in ('', 'Announcement ended'), status
@@ -88,4 +103,8 @@ async def announcements(page, instance, entry, dash, card, mark_audio):
     print('Verified announcements walkthrough: live UI, dismiss, saved PCM, replay UI and mock push', flush=True)
 
 
-SCENARIOS = {'setup': setup_only, 'announcements': announcements}
+async def announcement_controls(page, instance, entry, dash, card, mark_audio):
+    await announcements(page, instance, entry, dash, card, mark_audio, verify_controls=True)
+
+
+SCENARIOS = {'setup': setup_only, 'announcements': announcements, 'announcement-controls': announcement_controls}

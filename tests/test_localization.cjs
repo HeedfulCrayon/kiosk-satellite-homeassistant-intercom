@@ -9,6 +9,7 @@ const {JSDOM} = require('jsdom');
   Object.defineProperty(w.navigator, 'mediaDevices', {value:{getUserMedia:async () => ({getTracks:() => []})}});
   const audioNode = () => ({connect() {}, disconnect() {}});
   let autoplayAllowed = false;
+  let lastSource;
   w.AudioContext = class {
     state = 'suspended';
     async resume() { if (autoplayAllowed) this.state = 'running'; }
@@ -16,6 +17,8 @@ const {JSDOM} = require('jsdom');
     createMediaStreamSource() { return audioNode(); }
     createScriptProcessor() { return audioNode(); }
     createGain() { return {...audioNode(), gain:{}}; }
+    createBuffer(_, length, rate) { return {duration:length/rate, getChannelData:() => new Float32Array(length)}; }
+    createBufferSource() { return lastSource = {...audioNode(), start() {}}; }
   };
   const french = JSON.parse(fs.readFileSync('custom_components/kiosk_phone_intercom/frontend/translations/fr.json', 'utf8'));
   let requested = 0;
@@ -78,15 +81,28 @@ const {JSDOM} = require('jsdom');
   await panel._load();
   assert.equal(panel.shadowRoot.querySelector('.call-state').textContent, 'Annonce');
   onEvent({type:'state', state:'idle', reason:'Announcement ended', announcements:[{id:'saved', name:'Cuisine', seconds:5, text:'Dinner is ready'}]});
-  assert.equal(cardText('.error'), 'Annonce terminée');
+  assert.equal(cardText('.error'), '', 'normal completion is also hidden in French');
   assert.equal(cardText('.saved h3'), 'Annonces enregistrées');
   assert.equal(card.shadowRoot.querySelector('.saved .kiosk div').firstChild.textContent, 'Cuisine · 5\u00a0s');
   assert.equal(cardText('.saved-transcript'), 'Dinner is ready');
-  assert.equal(cardText('.saved button'), 'Écouter');
+  const savedLabel = () => card.shadowRoot.querySelector('.saved button').getAttribute('aria-label');
+  assert.equal(savedLabel(), 'Écouter');
+  const normalCallWS = hass.callWS;
+  let reply;
+  hass.callWS = () => new Promise(resolve => { reply = resolve; });
+  const replay = card.shadowRoot.querySelector('.saved button').onclick();
+  assert.equal(savedLabel(), 'Chargement…');
+  await flush();
+  reply({pcm:'AQA='});
+  await replay;
+  assert.equal(savedLabel(), 'Arrêter');
+  lastSource.onended();
+  assert.equal(savedLabel(), 'Écouter');
+  hass.callWS = normalCallWS;
   card.shadowRoot.querySelector('.saved button').click();
   await flush();
   assert.equal(cardText('.error'), 'Cette annonce n’est plus enregistrée');
-  const savedButton = name => [...card.shadowRoot.querySelectorAll('.saved button')].find(b => b.textContent === name);
+  const savedButton = name => [...card.shadowRoot.querySelectorAll('.saved button')].find(b => (b.getAttribute('aria-label') || b.textContent) === name);
   assert.ok(savedButton('Supprimer'));
   savedButton('Supprimer').click();
   assert.match(card.shadowRoot.textContent, /Supprimer cette annonce enregistrée \?/);

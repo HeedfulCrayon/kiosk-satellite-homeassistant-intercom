@@ -3,6 +3,7 @@ const MAX_AUDIO_IN_FLIGHT = 6;
 const MAX_AUDIO_QUEUED = 6;
 const PLAYBACK_AHEAD_SECONDS = 0.18;
 const MAX_PLAYBACK_AHEAD_SECONDS = 0.75;
+const ANNOUNCEMENT_ENDED = 'Announcement ended';
 const KIOSK_STATUS_LABELS = {
   ready:'Ready', checking:'Checking\u2026', off:'Intercom off', key:'Different intercom key',
   tls:'Encryption mismatch', dnd:'Do not disturb', unreachable:'Unreachable',
@@ -50,7 +51,8 @@ class KioskPhoneIntercomCard extends HTMLElement {
     this._error = {message:error.message || String(error), template};
   }
   _errorText(details = this._error) {
-    if (!details) return this._t(this._reason || '');
+    // A normal completion still drives audio draining, but is not a footer message.
+    if (!details) return this._reason === ANNOUNCEMENT_ENDED ? '' : this._t(this._reason || '');
     const {message, template} = details;
     // The WebSocket API supplies readiness failures as a message plus a status code.
     const status = /^Kiosk is not ready: (.+)$/.exec(message)?.[1];
@@ -129,7 +131,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
       // Reply replaces the announcement with an outgoing call. The idle
       // event in between must not drop the microphone just acquired.
       if (e.state === 'idle' && previous !== 'idle' && !this._replying) {
-        this._closeAudio(previous === 'listening' && this._reason === 'Announcement ended');
+        this._closeAudio(previous === 'listening' && this._reason === ANNOUNCEMENT_ENDED);
       }
       if (this._savedReplay && (e.state !== 'idle' || !isSaved(this._savedReplay.id))) this._closeAudio();
       if (!['idle', 'listening'].includes(e.state)) this._stopDrainingAudio();
@@ -143,11 +145,13 @@ class KioskPhoneIntercomCard extends HTMLElement {
     }
   }
   _render(focus = this.shadowRoot.activeElement?.dataset) {
+    if (this._savedReplay) this._savedReplay.button = null;
     const card = document.createElement('ha-card');
     card.innerHTML = `<style>.box{padding:20px} h2{margin:0 0 12px;font-size:1.2em} .status{margin:10px 0} .kiosk{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0}.kiosk small{display:block;opacity:.75} button{font:inherit;border:0;border-radius:8px;padding:10px 16px;margin:4px 8px 4px 0;background:var(--primary-color);color:var(--text-primary-color)} button.end{background:var(--error-color,#b3261e);color:white} button:disabled{opacity:.5} button.ptt{touch-action:none;user-select:none;-webkit-user-select:none;min-height:55px} button.ptt.active{background:var(--success-color,#16764a);color:white} .error{color:var(--error-color,#b3261e)}</style><div class="box"><h2></h2><div class="status"></div><div class="buttons"></div><div class="error"></div></div>`;
     const callStyles = document.createElement('style');
     callStyles.textContent = `
       .saved-transcript{margin:0 0 12px;color:var(--secondary-text-color);overflow-wrap:anywhere;white-space:pre-wrap}
+      button.saved-play,button[data-announcement-action=delete]{display:inline-grid;place-items:center;min-width:44px;min-height:44px;padding:8px;flex-shrink:0}
       .saved .kiosk{flex-wrap:wrap}
       .saved-actions{display:flex;flex-wrap:wrap;gap:8px}
       .saved-actions button{margin:0}
@@ -237,8 +241,10 @@ class KioskPhoneIntercomCard extends HTMLElement {
             return button;
           };
           const focusAction = announcementAction => ({announcementId:item.id, announcementAction});
-          const play = action('play', 'Play', () => this._playSaved(item.id));
-          play.disabled = this._busy || replayLoading || !!deletion?.pending;
+          const replay = this._savedReplay?.id === item.id ? this._savedReplay : null;
+          const play = action('play', 'Play', null, 'saved-play');
+          if (replay) replay.button = play;
+          this._updateSavedReplayButton(play, item.id, replay);
           if (deletion && !deletion.error) {
             const prompt = document.createElement('small');
             prompt.textContent = this._t('Delete this saved announcement?'); title.append(prompt);
@@ -253,7 +259,13 @@ class KioskPhoneIntercomCard extends HTMLElement {
             const remove = action('delete', 'Delete', () => {
               this._announcementDelete = {id:item.id};
               this._render(focusAction('cancel'));
-            }, 'secondary');
+            }, 'end');
+            const icon = document.createElement('ha-icon');
+            icon.setAttribute('icon', 'mdi:delete');
+            icon.setAttribute('aria-hidden', 'true');
+            remove.title = remove.textContent;
+            remove.setAttribute('aria-label', remove.title);
+            remove.replaceChildren(icon);
             remove.disabled = !!this._announcementDelete?.pending;
           }
           row.append(title, actions); recording.append(row);
@@ -516,8 +528,35 @@ class KioskPhoneIntercomCard extends HTMLElement {
     const rtt = m.rtt === null ? this._t('not measured') : this._t('about {rtt} ms', {rtt:Math.round(m.rtt)});
     node.textContent = this._t('Audio acknowledgement: {rtt}. Microphone chunks dropped: {mic}. Playback restarts: {restarts}; chunks dropped: {drops}. Restarts can include normal pauses.', {rtt, mic:m.micDrops, restarts:m.playbackRestarts, drops:m.playbackDrops});
   }
+  _isSavedReplayPlaying(replay) {
+    return !!replay?.playing && this._audio?.ctx?.state === 'running';
+  }
+  _updateSavedReplayButton(button, id, replay) {
+    const playing = this._isSavedReplayPlaying(replay);
+    const label = this._t(replay?.pending ? 'Loading\u2026' : playing ? 'Stop' : 'Play');
+    const icon = document.createElement('ha-icon');
+    icon.setAttribute('icon', replay?.pending ? 'mdi:progress-clock' : playing ? 'mdi:stop' : 'mdi:play');
+    icon.setAttribute('aria-hidden', 'true');
+    button.replaceChildren(icon);
+    button.setAttribute('aria-label', label);
+    button.title = label;
+    button.disabled = this._busy || !!replay?.pending || this._isSavedDeletionPending(id);
+    // Honor the displayed action even if the audio state changes before the next update.
+    button.onclick = playing ? () => this._stopSaved(replay) : () => this._playSaved(id);
+  }
+  _stopSaved(request) {
+    if (this._state !== 'idle' || this._busy || this._savedReplay !== request) return;
+    this._closeAudio();
+    this._render();
+  }
+  _isSavedDeletionPending(id) {
+    return this._announcementDelete?.id === id && !!this._announcementDelete.pending;
+  }
   async _playSaved(id) {
-    if (this._savedReplay) this._closeAudio();
+    if (this._state !== 'idle' || this._busy || this._isSavedDeletionPending(id)) return;
+    const current = this._savedReplay;
+    if (current?.id === id && current.pending) return;
+    if (current) this._closeAudio();
     const request = this._savedReplay = {id, pending:true};
     this._error = ''; this._render();
     try {
@@ -527,7 +566,18 @@ class KioskPhoneIntercomCard extends HTMLElement {
       const result = await this._hass.callWS({type:'kiosk_phone_intercom/announcement', ...this._target(), announcement_id:id});
       if (this._savedReplay !== request || this._state !== 'idle') return;
       const binary = atob(result.pcm);
-      for (let offset = 0; offset < binary.length; offset += 8192) this._play(btoa(binary.slice(offset, offset + 8192)), true);
+      let lastSource;
+      for (let offset = 0; offset < binary.length; offset += 8192) {
+        lastSource = this._play(btoa(binary.slice(offset, offset + 8192)), true) || lastSource;
+      }
+      if (lastSource) {
+        request.playing = true;
+        lastSource.onended = () => {
+          if (this._savedReplay !== request) return;
+          request.playing = false;
+          if (request.button) this._updateSavedReplayButton(request.button, request.id, request);
+        };
+      }
     } catch(e) {
       if (this._savedReplay === request) request.error = {message:e.message || String(e)};
     } finally {
@@ -579,6 +629,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
       const source = ctx.createBufferSource(); source.buffer = buffer; source.connect(ctx.destination);
       source.start(this._nextPlay); this._nextPlay += buffer.duration;
       this._updateDiagnostics();
+      return source;
     } catch(e) {
       const error = {message:e.message || String(e), template:'Playback error: {error}'};
       if (saved && this._savedReplay) this._savedReplay.error = error;

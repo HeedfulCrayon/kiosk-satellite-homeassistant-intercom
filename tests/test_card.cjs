@@ -235,6 +235,13 @@ const { JSDOM } = require('jsdom');
   assert.match(card.shadowRoot.textContent, /Saved announcements/);
   assert.deepEqual([...card.shadowRoot.querySelectorAll('.saved button')].map(b => b.getAttribute('aria-label') || b.textContent),
     ['Play', 'Delete', 'Play', 'Delete']);
+  const deleteButtons = card.shadowRoot.querySelectorAll('[data-announcement-action="delete"]');
+  assert.equal(deleteButtons.length, announcements.length, 'each saved recording has its own Delete button');
+  for (const button of deleteButtons) {
+    assert.ok(button.matches('.end'), 'Delete uses the red destructive action style');
+    assert.equal(button.querySelector('ha-icon')?.getAttribute('icon'), 'mdi:delete');
+    assert.equal(button.querySelector('ha-icon')?.getAttribute('aria-hidden'), 'true');
+  }
   assert.equal(card.shadowRoot.querySelector('.saved p'), null, 'playback is available before transcription');
 
   const spoken = 'Dinner is ready. <b>Come downstairs!</b>';

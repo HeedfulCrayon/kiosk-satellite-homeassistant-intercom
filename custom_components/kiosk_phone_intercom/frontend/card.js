@@ -155,6 +155,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
       .saved .kiosk{flex-wrap:wrap}
       .saved-actions{display:flex;flex-wrap:wrap;gap:8px}
       .saved-actions button{margin:0}
+      .saved-actions button[data-announcement-action=delete]{display:inline-flex;align-items:center;gap:6px}
       .saved-actions button.secondary{color:var(--primary-text-color);background:var(--secondary-background-color,#e9edef)}
       .saved-actions button[aria-disabled=true]{opacity:.5}
       button.enable-audio{font-size:.9em;padding:6px 10px;color:var(--primary-text-color);background:var(--secondary-background-color,#e9edef)}
@@ -259,7 +260,11 @@ class KioskPhoneIntercomCard extends HTMLElement {
             const remove = action('delete', 'Delete', () => {
               this._announcementDelete = {id:item.id};
               this._render(focusAction('cancel'));
-            }, 'secondary');
+            }, 'end');
+            const icon = document.createElement('ha-icon');
+            icon.setAttribute('icon', 'mdi:delete');
+            icon.setAttribute('aria-hidden', 'true');
+            remove.prepend(icon);
             remove.disabled = !!this._announcementDelete?.pending;
           }
           row.append(title, actions); recording.append(row);

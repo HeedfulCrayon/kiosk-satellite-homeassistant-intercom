@@ -278,6 +278,14 @@ const { JSDOM } = require('jsdom');
     assert.equal(card.shadowRoot.querySelector('button.ptt').textContent, 'Hold to talk', 'a listener never inherits an earlier hold');
   }
 
+  const existingCallWS = hass.callWS;
+  let finishEnd;
+  hass.callWS = msg => {
+    if (msg.action !== 'hangup') return existingCallWS(msg);
+    messages.push(msg);
+    onEvent({...connectedAnnouncement, state:'ending'});
+    return new Promise(resolve => { finishEnd = () => { onEvent(announcementRoster); resolve(); }; });
+  };
   holdAnnouncement();
   await tick();
   const contextAtEnd = card._audio.ctx;
@@ -285,6 +293,9 @@ const { JSDOM } = require('jsdom');
   const endAnnouncement = card.shadowRoot.querySelector('.buttons .end').onclick();
   assert.equal(announcementTracksStopped, stoppedBeforeEnd + 1, 'End announcement releases the microphone immediately');
   assert.equal(contextAtEnd.state, 'closed');
+  assert.equal(card.shadowRoot.querySelector('.status').textContent, 'Ending announcement…');
+  assert.equal(card.shadowRoot.querySelector('.buttons button'), null, 'no controls are available during teardown');
+  finishEnd();
   await endAnnouncement;
   assert.equal(messages.at(-1).action, 'hangup');
   assert.equal(messages.at(-1).call_id, 'live-out');

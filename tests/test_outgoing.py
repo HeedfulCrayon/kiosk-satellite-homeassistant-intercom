@@ -222,12 +222,6 @@ async def test_phone_broadcast_sends_one_way_audio_and_ends(outgoing_env):
     assert not any(event.get('type') == 'audio' for event, _ in events)
 
 
-class AnnouncementTeardownRegression(AssertionError):
-    """Only the observed PR #23 teardown failures are expected to fail."""
-
-
-@pytest.mark.xfail(strict=True, raises=AnnouncementTeardownRegression,
-                   reason='PR #23: End cancels already accepted announcement audio')
 async def test_end_announcement_drains_accepted_audio_before_end(outgoing_env, monkeypatch):
     bridge, _, _, state, _, received, _, _ = outgoing_env
     state['invite_status'] = 'listening'
@@ -259,15 +253,11 @@ async def test_end_announcement_drains_accepted_audio_before_end(outgoing_env, m
     await asyncio.wait_for(ending, 3)
 
     frame = await asyncio.wait_for(received.get(), 2)
-    if frame == '{"type": "end"}':
-        raise AnnouncementTeardownRegression('End arrived before the accepted speech')
-    assert frame == pcm
+    assert frame == pcm, 'End must not arrive before accepted speech'
     assert await asyncio.wait_for(received.get(), 2) == '{"type": "talk", "on": false}'
     assert await asyncio.wait_for(received.get(), 2) == '{"type": "end"}'
 
 
-@pytest.mark.xfail(strict=True, raises=AnnouncementTeardownRegression,
-                   reason='PR #23: sender goes idle while the previous receiver is still busy')
 async def test_end_announcement_waits_before_offering_another_broadcast(outgoing_env, receiving_phones, monkeypatch):
     bridge, discovery, _, _, _, _, _, _ = outgoing_env
     discovery.peers.pop('living-room')
@@ -291,7 +281,9 @@ async def test_end_announcement_waits_before_offering_another_broadcast(outgoing
     try:
         await asyncio.wait_for(ending_on_wire.wait(), 2)
         assert receiver.call is old_call
-        premature_idle = bridge.snapshot()['state'] == 'idle'
+        assert bridge.snapshot()['state'] == 'ending'
+        with pytest.raises(ValueError, match='Another call is already active'):
+            await bridge.place_broadcast(owner)
     finally:
         release_end.set()
         await asyncio.wait_for(ending, 3)
@@ -299,8 +291,103 @@ async def test_end_announcement_waits_before_offering_another_broadcast(outgoing
     await wait_for_state(bridge, state='idle')
     await bridge.place_broadcast(owner)
     assert receiver.call is not None and receiver.call is not old_call
-    if premature_idle:
-        raise AnnouncementTeardownRegression('Sender offered a new announcement while its previous receiver was still busy')
+
+
+async def test_end_waits_for_an_invited_receiver_that_already_accepted(outgoing_env, receiving_phones, monkeypatch):
+    bridge, discovery, _, _, _, _, _, _ = outgoing_env
+    discovery.peers.pop('living-room')
+    accepted, release_invite = asyncio.Event(), asyncio.Event()
+    incoming = Bridge.incoming
+
+    async def delay_first_response(receiver, request):
+        result = await incoming(receiver, request)
+        if receiver.virtual_id == 'delayed' and not accepted.is_set():
+            assert receiver.call is not None
+            accepted.set()
+            await release_invite.wait()
+        return result
+
+    monkeypatch.setattr(Bridge, 'incoming', delay_first_response)
+    fast, _ = await receiving_phones('fast')
+    delayed, _ = await receiving_phones('delayed')
+    owner = object()
+    await bridge.place_broadcast(owner)
+    await asyncio.wait_for(accepted.wait(), 2)
+    assert fast.call.socket is not None and delayed.call.socket is None
+
+    ending = asyncio.create_task(bridge.end(owner=owner))
+    try:
+        await wait_for_state(fast, state='idle')
+        assert delayed.call is not None
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(ending), .15)
+        assert bridge.snapshot()['state'] == 'ending'
+        with pytest.raises(ValueError, match='Another call is already active'):
+            await bridge.place_broadcast(owner)
+    finally:
+        release_invite.set()
+        await asyncio.wait_for(ending, 3)
+    assert delayed.call is None
+    await bridge.place_broadcast(owner)
+    await wait_for_state(bridge, state='in_call', recipients=2)
+
+
+async def test_end_announcement_times_out_a_stalled_writer(outgoing_env, monkeypatch):
+    bridge, _, _, state, _, received, _, _ = outgoing_env
+    state['invite_status'] = 'listening'
+    owner = object()
+    await bridge.place_broadcast(owner)
+    assert await asyncio.wait_for(received.get(), 2) == '{"type": "talk", "on": false}'
+
+    writing, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def stalled_pcm(*_args):
+        writing.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(ClientWebSocketResponse, 'send_bytes', stalled_pcm)
+    monkeypatch.setattr('custom_components.kiosk_phone_intercom.bridge.BROADCAST_DRAIN_TIMEOUT', .05)
+    await bridge.set_talk(owner, True, 1)
+    assert await asyncio.wait_for(received.get(), 2) == '{"type": "talk", "on": true}'
+    await bridge.send_pcm(owner, base64.b64encode(b'\x01\x00').decode(), 1)
+    await asyncio.wait_for(writing.wait(), 2)
+    await asyncio.wait_for(bridge.end(owner=owner), 1)
+    assert cancelled.is_set()
+    assert await asyncio.wait_for(received.get(), 2) == '{"type": "end"}'
+    assert bridge.snapshot()['state'] == 'idle'
+
+
+async def test_audio_drain_deadline_does_not_interrupt_socket_close(outgoing_env, monkeypatch):
+    bridge, _, _, state, _, received, _, _ = outgoing_env
+    state['invite_status'] = 'listening'
+    owner = object()
+    await bridge.place_broadcast(owner)
+    assert await asyncio.wait_for(received.get(), 2) == '{"type": "talk", "on": false}'
+    closing, release_close = asyncio.Event(), asyncio.Event()
+    close = ClientWebSocketResponse.close
+
+    async def pause_close(ws, *args, **kwargs):
+        closing.set()
+        await release_close.wait()
+        return await close(ws, *args, **kwargs)
+
+    monkeypatch.setattr(ClientWebSocketResponse, 'close', pause_close)
+    monkeypatch.setattr('custom_components.kiosk_phone_intercom.bridge.BROADCAST_DRAIN_TIMEOUT', .05)
+    ending = asyncio.create_task(bridge.end(owner=owner))
+    try:
+        assert await asyncio.wait_for(received.get(), 2) == '{"type": "end"}'
+        await asyncio.wait_for(closing.wait(), 2)
+        # Audio drain has already completed; the peer still needs to close.
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(ending), .15)
+        assert bridge.snapshot()['state'] == 'ending'
+    finally:
+        release_close.set()
+        await asyncio.wait_for(ending, 2)
+    assert bridge.snapshot()['state'] == 'idle'
 
 
 async def test_broadcast_fans_out_to_phone_and_delayed_kiosk_without_displacing_busy_phone(outgoing_env, receiving_phones):
@@ -431,7 +518,8 @@ async def test_broadcast_duration_limit_ends_the_audio_socket(outgoing_env, monk
     await bridge.place_broadcast(object())
     assert await asyncio.wait_for(received.get(), 2) == '{"type": "talk", "on": false}'
     assert await asyncio.wait_for(received.get(), 2) == '{"type": "end"}'
-    assert bridge.snapshot()['state'] == 'idle' and bridge.snapshot()['reason'] == 'Announcement ended'
+    await wait_for_state(bridge, state='idle')
+    assert bridge.snapshot()['reason'] == 'Announcement ended'
 
 
 async def test_early_answer_before_invite_response_keeps_connected_state(outgoing_env):

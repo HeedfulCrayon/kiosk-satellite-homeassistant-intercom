@@ -68,6 +68,8 @@ const {JSDOM} = require('jsdom');
   onEvent({type:'state', state:'in_call', kind:'broadcast', direction:'outgoing', call_id:'out', owner:true});
   assert.equal(cardText('.call-hero h2'), 'Annoncer à tous');
   assert.equal(cardText('.buttons .end'), 'Terminer l’annonce');
+  onEvent({type:'state', state:'ending', kind:'broadcast', direction:'outgoing', call_id:'out', owner:true});
+  assert.equal(cardText('.status'), 'Fin de l’annonce…');
   onEvent({type:'state', state:'idle'});
   onEvent({type:'state', state:'listening', kind:'broadcast', caller:'Cuisine', call_id:'live', live:true});
   assert.equal(cardText('.call-label'), 'Annonce');

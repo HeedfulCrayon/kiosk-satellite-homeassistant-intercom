@@ -223,7 +223,8 @@ class KioskPhoneIntercomCard extends HTMLElement {
     const box = card.querySelector('.box');
     const buttons = card.querySelector('.buttons');
     if (this._sendingAnnouncement) {
-      status.textContent = this._t(this._state === 'in_call' ? 'Announcement connected.' : 'Starting announcement\u2026');
+      status.textContent = this._t(this._state === 'in_call' ? 'Announcement connected.'
+        : this._state === 'ending' ? 'Ending announcement\u2026' : 'Starting announcement\u2026');
     } else if (this._state === 'calling' && this._inviteStatus === 'ringing') {
       status.textContent = this._t('{caller} is ringing. Answer on the kiosk. On a supported Echo Dot, press the Action button.', {caller:this._caller || this._t('Kiosk')});
     } else if (this._state === 'calling' && this._inviteStatus === 'auto') {

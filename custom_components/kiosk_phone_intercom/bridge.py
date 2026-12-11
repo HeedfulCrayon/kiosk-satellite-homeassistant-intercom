@@ -20,6 +20,7 @@ MAX_SAVED_ANNOUNCEMENTS = 5
 BROADCAST_DURATION = 600
 BROADCAST_QUEUE_SIZE = 12
 BROADCAST_IO_TIMEOUT = 2
+BROADCAST_DRAIN_TIMEOUT = 2
 LAN_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in
                      ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '169.254.0.0/16'))
 
@@ -58,7 +59,9 @@ class Broadcast:
     pending: int
     eligible: bool = False
     recipients: dict[str, tuple[asyncio.Queue, asyncio.Task]] = field(default_factory=dict)
+    invited_workers: set[asyncio.Task] = field(default_factory=set)
     notify_peer: bool = True
+    closing: asyncio.Task | None = None
 
 
 @dataclass
@@ -443,7 +446,7 @@ class Bridge:
         notify = True
 
         def active():
-            return self.call is c and (still_subscribed is None or still_subscribed())
+            return self.call is c and c.state != 'ending' and (still_subscribed is None or still_subscribed())
 
         try:
             await asyncio.wait_for(discovery.probe(peer), 8)
@@ -458,6 +461,10 @@ class Bridge:
             # An unanswered HTTP response may still have admitted this call.
             # If so, send a hangup after the invite returns or times out.
             invited = True
+            worker = asyncio.current_task()
+            assert worker is not None  # _broadcast_to is spawned as a task.
+            b.invited_workers.add(worker)
+            worker.add_done_callback(b.invited_workers.discard)
             async with session.post(f'{"https" if self.tls else "http"}://{host}/api/intercom/call',
                     json=self._invite_payload(c), headers={'Authorization': 'Bearer ' + signed}, allow_redirects=False,
                     ssl=False if self.tls else True) as response:
@@ -478,7 +485,8 @@ class Bridge:
             ws = await self._open_outgoing_audio(c.call_id, host)
             if not active():
                 return
-            queue = asyncio.Queue(maxsize=BROADCAST_QUEUE_SIZE)
+            # Keep a slot for the end marker even when the media queue is full.
+            queue = asyncio.Queue(maxsize=BROADCAST_QUEUE_SIZE + 1)
             queue.put_nowait(c.talking)
             b.recipients[peer.kiosk_id] = queue, asyncio.current_task()
             b.pending -= 1
@@ -491,7 +499,7 @@ class Bridge:
             writer = asyncio.create_task(self._write_broadcast_peer(c, ws, queue))
             stream_tasks = (reader, writer)
             done, _ = await asyncio.wait(stream_tasks, return_when=asyncio.FIRST_COMPLETED)
-            notify = reader not in done
+            notify = reader not in done and not (writer in done and writer.result())
             for task in done:
                 task.result()
         except (ClientError, OSError, ValueError, TypeError, RuntimeError, asyncio.TimeoutError):
@@ -501,7 +509,7 @@ class Bridge:
                 b.pending -= 1
             else:
                 b.recipients.pop(peer.kiosk_id, None)
-            if self.call is c:
+            if self.call is c and c.state != 'ending':
                 if not b.recipients and not b.pending:
                     if b.started.done():
                         self.last_reason = 'Announcement ended'
@@ -545,6 +553,9 @@ class Bridge:
     async def _write_broadcast_peer(self, c, ws, queue):
         while self.call is c:
             frame = await queue.get()
+            if frame is None:
+                await asyncio.wait_for(ws.send_json({'type': 'end'}), BROADCAST_IO_TIMEOUT)
+                return True
             if isinstance(frame, bool):
                 await asyncio.wait_for(ws.send_json({'type': 'talk', 'on': frame}), BROADCAST_IO_TIMEOUT)
             else:
@@ -555,9 +566,9 @@ class Bridge:
     @staticmethod
     def _queue_broadcast(c, frame):
         for queue, task in c.broadcast.recipients.values():
-            try:
+            if queue.qsize() < BROADCAST_QUEUE_SIZE:
                 queue.put_nowait(frame)
-            except asyncio.QueueFull:
+            else:
                 # Never queue unbounded audio or let a slow socket hold up its peers.
                 if not task.cancelling():
                     task.cancel()
@@ -611,10 +622,32 @@ class Bridge:
                 return
             if owner is not None and c.owner is not None and c.owner is not owner:
                 raise ValueError('Call belongs to another connection')
-            self.call = None
             if c.timer and c.timer is not asyncio.current_task():
                 c.timer.cancel()
-            self._publish_state()
+            b = c.broadcast
+            closing = b.closing if b is not None else None
+            # Cancel during initial dialing still returns immediately. Once a
+            # listener has connected, also wait for outstanding invites: a peer
+            # may already be listening even if its HTTP reply hasn't arrived.
+            workers = set()
+            if closing is None and b is not None and notify_peer and b.started.done() and b.started.result() is None:
+                workers = b.invited_workers - {asyncio.current_task()}
+            if closing is None and workers:
+                c.state = 'ending'
+                c.talking = False
+                recipients = tuple(b.recipients.values())
+                for queue, _ in recipients:
+                    queue.put_nowait(None)
+                streaming = {task for _, task in recipients} & workers
+                closing = b.closing = asyncio.create_task(self._finish_broadcast(c, workers, streaming))
+                self._publish_state()
+            elif closing is None:
+                self.call = None
+                self._publish_state()
+        if closing is not None:
+            # An interrupted card request must not cancel the shared cleanup.
+            await asyncio.shield(closing)
+            return
         if c.broadcast is not None:
             c.broadcast.notify_peer = notify_peer
             if not c.broadcast.started.done():
@@ -646,6 +679,21 @@ class Bridge:
                                                    'decline' if c.state == 'ringing' else 'hangup'))
         if c.socket:
             await c.socket.close()
+
+    async def _finish_broadcast(self, c, workers, streaming):
+        if streaming:
+            _, pending = await asyncio.wait(streaming, timeout=BROADCAST_DRAIN_TIMEOUT)
+            # A worker removes itself from recipients before it closes the socket.
+            # Do not interrupt that cleanup if the audio deadline expires then.
+            for _, task in c.broadcast.recipients.values():
+                if task in pending and not task.cancelling():
+                    task.cancel()
+        # Invites, socket handshakes, and each worker's cleanup have their own timeouts.
+        await asyncio.gather(*workers, return_exceptions=True)
+        async with self.lock:
+            if self.call is c:
+                self.call = None
+                self._publish_state()
 
     async def audio(self, request):
         if self.tls and not request.secure:

@@ -35,6 +35,7 @@ async def test_settings_are_independent_and_used_for_future_notifications():
     await persistent.async_turn_on()
     call = SimpleNamespace(action='unique-action', name='Kitchen')
     data = notification_data(first, call)
+    assert data['clickAction'] == '/phone/view'
     assert data['channel'] == 'Intercom'
     assert data['vibrationPattern'] == '0, 500, 200, 500'
     assert data['persistent'] is True and data['sticky'] is True
@@ -50,11 +51,30 @@ async def test_settings_are_independent_and_used_for_future_notifications():
     assert 'persistent' not in notification_data(first, call)
 
 
+def test_incoming_call_push_fits_apns_collapse_id_limit():
+    phone = entry('01JABCDEF0123456789ABCDEFG')
+    call = SimpleNamespace(action='KPI_DECLINE_' + 'a' * 32, name='Kitchen')
+    tag = notification_data(phone, call)['tag']
+    assert len(tag.encode('utf-8')) <= 64
+    # Regenerating the tag to clear the call must give the same identifier.
+    assert notification_data(phone, call)['tag'] == tag
+
+
+def test_incoming_call_push_opens_the_dashboard_on_ios():
+    call = SimpleNamespace(action='KPI_DECLINE_' + 'a' * 32, name='Kitchen')
+    data = notification_data(entry('phone'), call)
+    assert data['url'] == '/phone/view'
+    assert data['actions'][1] == {
+        'action': call.action, 'title': 'Decline', 'authenticationRequired': True,
+    }
+
+
 def test_saved_announcement_notification_uses_text_when_whisper_has_some():
     phone = entry('phone')
     title, message, data = saved_announcement_notification(phone, 'Kitchen', 'ann-1')
     assert (title, message) == ('Intercom announcement', 'Kitchen made an announcement')
     assert data['actions'] == [{'action': 'URI', 'title': 'Open', 'uri': '/phone/view'}]
+    assert data['url'] == data['clickAction'] == '/phone/view'
     title, message, _ = saved_announcement_notification(phone, 'Kitchen', 'ann-1', 'Dinner is ready')
     assert (title, message) == ('Announcement from Kitchen', 'Transcript: Dinner is ready')
     _, message, _ = saved_announcement_notification(phone, 'Kitchen', 'ann-1', 'request_location_update')

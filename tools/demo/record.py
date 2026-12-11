@@ -15,7 +15,7 @@ from zipfile import ZipFile
 
 COMPONENT = Path('custom_components/kiosk_phone_intercom')
 TOOLS = Path(__file__).resolve().parent
-SPEECH_SCENARIOS = ('announcements', 'announcement-controls')
+SPEECH_SCENARIOS = ('announcements', 'announcement-controls', 'announcement-deletion')
 SCENARIO_NAMES = ('setup', *SPEECH_SCENARIOS)
 
 # Isolate the demo LAN, not the filesystem. Only run trusted source code.
@@ -156,7 +156,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkout', type=Path, default=Path.cwd(), help='local Git worktree to demo (default: cwd)')
     parser.add_argument('--scenario', default='setup', choices=SCENARIO_NAMES,
-                        help='baseline setup (default), live/replay, or live/replay with icon controls')
+                        help='baseline setup (default), live/replay, or live/replay with icon controls or deletion')
     parser.add_argument('--output-dir', type=Path, default=TOOLS.parents[1] / '.demo-runs',
                         help='directory to hold private per-run output (default: .demo-runs in this checkout)')
     options = parser.parse_args()

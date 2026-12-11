@@ -1,7 +1,8 @@
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock
 import pytest
-from custom_components.kiosk_phone_intercom import ws_subscribe, ws_action, ws_audio, ws_talk, ws_call
+from custom_components.kiosk_phone_intercom import ws_subscribe, ws_action, ws_audio, ws_talk, ws_call, ws_delete_announcement
+from custom_components.kiosk_phone_intercom.bridge import Bridge as PhoneBridge, SavedAnnouncement
 
 class Connection:
     def __init__(self, user):
@@ -106,3 +107,27 @@ def test_shared_dashboard_legacy_card_routes_by_view_and_enforces_user(env):
     assert first_user in first['subscribers']
     ws_subscribe(hass, first_user, {'id': 2, 'dashboard_path': '/shared/bob'})
     assert first_user.errors[-1][1] == 'unauthorized'
+
+
+def test_delete_announcement_routes_to_legacy_dashboard_view_with_same_owner():
+    def phone(view, recordings):
+        bridge = PhoneBridge('key', '127.0.0.1', 8124, view, view, lambda *_: None, None)
+        bridge.saved_announcements.extend(recordings)
+        return {'entry': SimpleNamespace(data={'user_id': 'owner', 'managed_dashboard': 'shared',
+                                               'dashboard_path': f'/shared/{view}'}), 'bridge': bridge}
+
+    first = phone('first', [SavedAnnouncement('first-recording', 'kitchen', 'Kitchen', b'\x01\x00')])
+    second = phone('second', [SavedAnnouncement('second-recording', 'kitchen', 'Kitchen', b'\x02\x00')])
+    hass = SimpleNamespace(data={'kiosk_phone_intercom': {'entries': {'first': first, 'second': second}}})
+    owner = Connection('owner')
+    ws_delete_announcement(hass, owner, {'id': 1, 'dashboard_path': '/shared/second',
+                                          'announcement_id': 'first-recording'})
+    assert owner.errors[0][1] == 'not_found'
+    assert first['bridge'].announcement_pcm('first-recording') == b'\x01\x00'
+    assert second['bridge'].announcement_pcm('second-recording') == b'\x02\x00'
+
+    ws_delete_announcement(hass, owner, {'id': 2, 'dashboard_path': '/shared/second',
+                                          'announcement_id': 'second-recording'})
+    assert owner.results == [(2, None)]
+    assert second['bridge'].announcement_pcm('second-recording') is None
+    assert first['bridge'].announcement_pcm('first-recording') == b'\x01\x00'

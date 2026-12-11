@@ -16,7 +16,7 @@ from zipfile import ZipFile
 COMPONENT = Path('custom_components/kiosk_phone_intercom')
 TOOLS = Path(__file__).resolve().parent
 SPEECH_SCENARIOS = ('announcements', 'announcement-controls', 'announcement-deletion')
-SCENARIO_NAMES = ('setup', *SPEECH_SCENARIOS)
+SCENARIO_NAMES = ('setup', *SPEECH_SCENARIOS, 'phone-announcement')
 
 # Isolate the demo LAN, not the filesystem. Only run trusted source code.
 PRIVATE_LAN = '''

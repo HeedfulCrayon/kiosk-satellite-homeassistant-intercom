@@ -1,5 +1,6 @@
 """UI flows that run after generic install, registration, and setup."""
 import asyncio
+from contextlib import AsyncExitStack
 import json
 import re
 import subprocess
@@ -7,7 +8,7 @@ import time
 
 from playwright.async_api import expect
 
-from harness import caption, HA, COMPONENT, KIOSK_NAME
+from harness import caption, HA, COMPONENT, KIOSK_IP, KIOSK_NAME
 
 
 async def setup_only(page, instance, entry, dash, card, mark_audio):
@@ -146,9 +147,91 @@ async def announcement_deletion(page, instance, entry, dash, card, mark_audio):
     await announcements(page, instance, entry, dash, card, mark_audio, verify_deletion=True)
 
 
+async def phone_announcement(page, instance, entry, dash, card, mark_audio):
+    from custom_components.kiosk_phone_intercom.bridge import Bridge
+    from custom_components.kiosk_phone_intercom.mdns import Announcer, announcement
+
+    async def no_push(_call):
+        pass  # These receivers model kiosks, not Companion notification targets.
+
+    await instance.announcer.stop()
+    instance.announcer = None
+    async with AsyncExitStack() as cleanup:
+        receivers = []
+        for name in ('Office Kiosk', 'Hallway Kiosk'):
+            kiosk_id = 'demo-' + name.lower().split()[0]
+            receiver = Bridge(instance.intercom_key, KIOSK_IP, 0, kiosk_id, name, lambda *_: None, no_push)
+            await receiver.start()
+            cleanup.push_async_callback(receiver.stop)
+            packet = (kiosk_id, name, KIOSK_IP, receiver.port)
+            announcer = Announcer(KIOSK_IP, announcement(*packet), announcement(*packet, 0))
+            await announcer.start()
+            cleanup.push_async_callback(announcer.stop)
+            receivers.append(receiver)
+            kiosk = card.locator('.kiosk').filter(has_text=name)
+            await expect(kiosk.get_by_role('button', name='Call')).to_be_enabled()
+        button = card.get_by_role('button', name='Announce to all')
+        await expect(button).to_be_enabled()
+        # Observe the real Chromium capture lifecycle without replacing its stream.
+        await page.evaluate('''() => {
+          const media = navigator.mediaDevices;
+          const acquire = media.getUserMedia.bind(media);
+          const tracks = [];
+          let requests = 0;
+          media.getUserMedia = async constraints => {
+            requests++;
+            const stream = await acquire(constraints);
+            tracks.push(...stream.getAudioTracks());
+            return stream;
+          };
+          window.demoMicrophone = () => ({requests, live: tracks.filter(t => t.readyState === 'live').length});
+        }''')
+        await caption(page, 'Real Home Assistant card · simulated kiosks and microphone', 2)
+        await button.click()
+        talk = card.get_by_role('button', name='Hold to talk, release to mute')
+        await expect(talk).to_be_visible()
+        # PTT is ready as soon as one peer connects; a second can join later.
+        async with asyncio.timeout(5):
+            while not all(peer.call and peer.call.socket for peer in receivers):
+                await asyncio.sleep(.05)
+        assert all(not peer.call.recorded for peer in receivers)
+        assert await page.evaluate('demoMicrophone()') == {'requests': 0, 'live': 0}
+        await caption(page, 'Both kiosks connected · microphone is off until you hold', 1.8)
+        await talk.hover()
+
+        async def wait_for_audio():
+            while not all(peer.call and any(peer.call.recorded) for peer in receivers):
+                await asyncio.sleep(.05)
+
+        await page.mouse.down()
+        try:
+            await expect(talk).to_have_text('Announcing… release to mute')
+            await asyncio.wait_for(wait_for_audio(), 5)
+            assert await page.evaluate('demoMicrophone()') == {'requests': 1, 'live': 1}
+            await caption(page, 'Both simulated kiosks received live microphone audio', 1.5)
+        finally:
+            await page.mouse.up()
+        await expect(talk).to_have_text('Hold to talk')
+        assert await page.evaluate('demoMicrophone()') == {'requests': 1, 'live': 0}
+        # Let in-flight frames drain and measure a full quiet interval on both sockets.
+        await asyncio.sleep(.25)
+        received = [len(peer.call.recorded) for peer in receivers]
+        await caption(page, 'Release to mute · tap End announcement when finished', 1.4)
+        assert [len(peer.call.recorded) for peer in receivers] == received
+        await card.get_by_role('button', name='End announcement').click()
+        await expect(button).to_be_enabled()
+        async with asyncio.timeout(4):
+            while any(peer.call is not None for peer in receivers):
+                await asyncio.sleep(.05)
+        assert all(peer.saved_announcements and any(peer.saved_announcements[-1].pcm) for peer in receivers)
+        await caption(page, 'Announcement ended on both kiosks · back to the dashboard', 2.5)
+        print('Verified phone announcement: muted at start, live microphone PCM on both receivers, both sessions ended', flush=True)
+
+
 SCENARIOS = {
     'setup': setup_only,
     'announcements': announcements,
     'announcement-controls': announcement_controls,
     'announcement-deletion': announcement_deletion,
+    'phone-announcement': phone_announcement,
 }

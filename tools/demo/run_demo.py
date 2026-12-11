@@ -24,14 +24,17 @@ async def record(folder, archive, scenario, revision):
                     env = dict(os.environ, DISPLAY=display, XAUTHORITY=str(auth), PULSE_SERVER=server, PULSE_SINK=audio)
                     env.pop('WAYLAND_DISPLAY', None)
                     env.pop('DBUS_SESSION_BUS_ADDRESS', None)
+                    media_args = ['--use-fake-device-for-media-stream'] if scenario == 'phone-announcement' else []
                     browser = await pw.chromium.launch(
                         headless=False, env=env, ignore_default_args=['--mute-audio'],
                         args=['--ozone-platform=x11', '--kiosk', '--window-position=0,0',
                               f'--window-size={WIDTH},{HEIGHT}', '--disable-background-networking',
-                              '--autoplay-policy=no-user-gesture-required'],
+                              '--autoplay-policy=no-user-gesture-required', *media_args],
                     )
                     try:
                         context = await browser.new_context(no_viewport=True, color_scheme='light')
+                        if media_args:
+                            await context.grant_permissions(['microphone'], origin=HA)
                         tokens = json.dumps(json.dumps(instance.tokens))
                         await context.add_init_script(f'''if (location.origin === {json.dumps(HA)}) {{
                           localStorage.setItem('hassTokens', {tokens});

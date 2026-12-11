@@ -50,7 +50,7 @@ async def async_setup(hass, config):
         StaticPathConfig('/kiosk_phone_intercom/frontend-translations', str(Path(__file__).parent / 'frontend' / 'translations'), False),
         StaticPathConfig('/kiosk_phone_intercom/icon.png', str(Path(__file__).parent / 'brand' / 'icon.png'), False),
     ])
-    for handler in (ws_subscribe, ws_action, ws_audio, ws_talk, ws_call, ws_announcement,
+    for handler in (ws_subscribe, ws_action, ws_audio, ws_talk, ws_call, ws_broadcast, ws_announcement,
                     ws_delete_announcement, ws_management):
         websocket_api.async_register_command(hass, handler)
     data = hass.data.setdefault(DOMAIN, {})
@@ -318,7 +318,14 @@ def ws_subscribe(hass, connection, msg):
         connection.send_error(msg['id'], 'already_subscribed', 'Already subscribed')
         return
     message_id = msg['id']
-    subscribers[connection] = lambda event: connection.send_event(message_id, event)
+    def send(event):
+        c = active['bridge'].call
+        if (event.get('type') == 'state' and event.get('direction') == 'outgoing'
+                and c and c.call_id == event['call_id']):
+            event = {**event, 'owner': c.owner is connection}
+        connection.send_event(message_id, event)
+
+    subscribers[connection] = send
 
     @callback
     def unsubscribe():
@@ -329,7 +336,7 @@ def ws_subscribe(hass, connection, msg):
 
     connection.subscriptions[message_id] = unsubscribe
     connection.send_result(message_id)
-    connection.send_event(message_id, {'type': 'state', **active['bridge'].snapshot()})
+    send({'type': 'state', **active['bridge'].snapshot()})
 
 
 @websocket_api.websocket_command({'type': 'kiosk_phone_intercom/action', probatio.Required('action'): str,
@@ -363,28 +370,32 @@ async def ws_action(hass, connection, msg):
     connection.send_result(msg['id'])
 
 
-@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/audio', probatio.Required('pcm'): str, probatio.Optional('segment', default=0): int, probatio.Optional('entry_id'): str, probatio.Optional('dashboard_path'): str})
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/audio', probatio.Required('pcm'): str,
+                                  probatio.Optional('segment', default=0): int, probatio.Optional('call_id'): str,
+                                  probatio.Optional('entry_id'): str, probatio.Optional('dashboard_path'): str})
 @websocket_api.async_response
 async def ws_audio(hass, connection, msg):
     active = get_active(hass, connection, msg)
     if not active:
         return
     try:
-        await active['bridge'].send_pcm(connection, msg['pcm'], msg.get('segment', 0))
+        await active['bridge'].send_pcm(connection, msg['pcm'], msg.get('segment', 0), call_id=msg.get('call_id'))
     except (ValueError, ConnectionError) as exc:
         connection.send_error(msg['id'], 'audio_error', str(exc))
         return
     connection.send_result(msg['id'])
 
 
-@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/talk', probatio.Required('on'): bool, probatio.Optional('segment', default=0): int, probatio.Optional('entry_id'): str, probatio.Optional('dashboard_path'): str})
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/talk', probatio.Required('on'): bool,
+                                  probatio.Optional('segment', default=0): int, probatio.Optional('call_id'): str,
+                                  probatio.Optional('entry_id'): str, probatio.Optional('dashboard_path'): str})
 @websocket_api.async_response
 async def ws_talk(hass, connection, msg):
     active = get_active(hass, connection, msg)
     if not active:
         return
     try:
-        await active['bridge'].set_talk(connection, msg['on'], msg.get('segment', 0))
+        await active['bridge'].set_talk(connection, msg['on'], msg.get('segment', 0), call_id=msg.get('call_id'))
     except (ValueError, ConnectionError) as exc:
         connection.send_error(msg['id'], 'talk_error', str(exc))
         return
@@ -394,6 +405,17 @@ async def ws_talk(hass, connection, msg):
 @websocket_api.websocket_command({'type': 'kiosk_phone_intercom/call', probatio.Required('kiosk_id'): str, probatio.Optional('entry_id'): str, probatio.Optional('dashboard_path'): str})
 @websocket_api.async_response
 async def ws_call(hass, connection, msg):
+    await _ws_place(hass, connection, msg)
+
+
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/broadcast',
+                                  probatio.Optional('entry_id'): str, probatio.Optional('dashboard_path'): str})
+@websocket_api.async_response
+async def ws_broadcast(hass, connection, msg):
+    await _ws_place(hass, connection, msg, broadcast=True)
+
+
+async def _ws_place(hass, connection, msg, *, broadcast=False):
     active = get_active(hass, connection, msg)
     if not active:
         return
@@ -403,8 +425,13 @@ async def ws_call(hass, connection, msg):
         connection.send_error(msg['id'], 'not_subscribed', 'Open the intercom card first')
         return
     try:
-        await active['bridge'].place_call(
-            connection, msg['kiosk_id'], still_subscribed=lambda: subscribers.get(connection) is subscription)
+        def still_subscribed():
+            return subscribers.get(connection) is subscription
+
+        if broadcast:
+            await active['bridge'].place_broadcast(connection, still_subscribed=still_subscribed)
+        else:
+            await active['bridge'].place_call(connection, msg['kiosk_id'], still_subscribed=still_subscribed)
     except (ValueError, ConnectionError) as exc:
         connection.send_error(msg['id'], 'call_error', str(exc))
         return

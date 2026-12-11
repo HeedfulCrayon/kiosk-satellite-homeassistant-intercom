@@ -9,6 +9,7 @@ const { JSDOM } = require('jsdom');
   let stopped = false, captured, delivered, stoppedContext = false, playbacks = 0, autoplayBlocked = false;
   const track = {stop: () => {stopped = true;}};
   Object.defineProperty(w.navigator, 'mediaDevices', {value:{getUserMedia: async () => ({getTracks:()=>[track]})}});
+  const sources = [];
   class FakeAudioContext {
     constructor(){this.sampleRate=48000;this.currentTime=10;this.destination={};this.state='suspended';}
     resume(){if (autoplayBlocked) return new Promise(() => {}); this.state='running'; return Promise.resolve();}
@@ -17,7 +18,7 @@ const { JSDOM } = require('jsdom');
     createScriptProcessor(){captured={connect(){},disconnect(){}};return captured;}
     createGain(){return {gain:{value:1},connect(){},disconnect(){}};}
     createBuffer(channels,n,rate){return {duration:n/rate,getChannelData:()=>new Float32Array(n)};}
-    createBufferSource(){return {connect(){},start(t){delivered=t; playbacks++;}};}
+    createBufferSource(){const source = {connect(){},start(t){delivered=t; playbacks++;}}; sources.push(source); return source;}
   }
   w.AudioContext = FakeAudioContext;
   // Exercise the card even if the script is decoded using a legacy charset.
@@ -198,18 +199,36 @@ const { JSDOM } = require('jsdom');
   assert.equal(messages.at(-1).call_id, 'announcement-2');
   assert.ok(card._audio, 'the callback keeps the microphone opened for the outgoing call');
   assert.match(card.shadowRoot.textContent, /Calling Kitchen/);
-  hass.callWS = async message => {
-    assert.equal(message.type, 'kiosk_phone_intercom/announcement');
-    assert.equal(message.announcement_id, 'saved-1');
-    return {pcm: Buffer.from([1, 0, 255, 127]).toString('base64')};
-  };
   const announcements = [
     {id:'saved-1', name:'Kitchen', seconds:1, text:''},
     {id:'saved-2', name:'Office', seconds:2, text:''},
   ];
   const idle = {type:'state', state:'idle', caller:'', call_id:'', kiosks:[{id:'k1', name:'Kitchen', status:'ready'}]};
-  onEvent({...idle, audible_announcements:false});
-  assert.doesNotMatch(card.shadowRoot.textContent, /Enable announcement audio/, 'text-only mode does not ask to enable audio');
+  const savedButtons = () => [...card.shadowRoot.querySelectorAll('.saved button')];
+  const replayState = () => savedButtons().map(b => [b.textContent, b.disabled]);
+  onEvent({...idle, audible_announcements:false, announcements:[announcements[0]]});
+  const replayIds = [];
+  hass.callWS = async message => {
+    replayIds.push(message.announcement_id);
+    return {pcm: Buffer.alloc(8196).toString('base64')};
+  };
+  await savedButtons()[0].onclick();
+  assert.deepEqual(replayState(), [['Playing…', true]]);
+  for (const stoppedState of ['interrupted', 'suspended']) {
+    const pausedContext = card._audio.ctx;
+    pausedContext.state = stoppedState;
+    pausedContext.onstatechange();
+    assert.doesNotMatch(card.shadowRoot.textContent, /Enable announcement audio/, 'text-only mode has no audio unlock button');
+    assert.deepEqual(replayState(), [['Play', false]], `the single recording can be retried when audio is ${stoppedState}`);
+    const beforeRetry = playbacks;
+    savedButtons()[0].click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(pausedContext.state, 'closed', 'retry stops the old replay');
+    assert.equal(playbacks, beforeRetry + 2, 'retry schedules every chunk from the beginning');
+    assert.deepEqual(replayState(), [['Playing…', true]]);
+  }
+  assert.deepEqual(replayIds, ['saved-1', 'saved-1', 'saved-1'], 'each retry fetches the same recording again');
+  sources.at(-1).onended();
   onEvent({...idle, announcements});
   assert.match(card.shadowRoot.textContent, /Saved announcements/);
   assert.equal(card.shadowRoot.querySelectorAll('.saved button').length, 2);
@@ -226,13 +245,50 @@ const { JSDOM } = require('jsdom');
     'the transcript follows its own Play button');
   assert.equal(transcript.querySelector('b'), null, 'transcribed words are not interpreted as HTML');
   assert.equal(audioOnly.querySelector('p'), null, 'a different recording has no transcript');
+  const pendingReplay = new Map();
+  hass.callWS = message => {
+    assert.equal(message.type, 'kiosk_phone_intercom/announcement');
+    return new Promise(resolve => pendingReplay.set(message.announcement_id, resolve));
+  };
+  const firstReplay = play.onclick();
+  assert.deepEqual(replayState(), [['Loading…', true], ['Play', false]], 'only the clicked row shows loading');
+  await new Promise(resolve => setImmediate(resolve));
+  const secondReplay = savedButtons()[1].onclick();
+  assert.deepEqual(replayState(), [['Play', false], ['Loading…', true]], 'another row can take over while loading');
   const savedHeard = playbacks;
-  await play.onclick();
-  assert.equal(playbacks, savedHeard + 1, 'playing a saved announcement plays its audio');
+  pendingReplay.get('saved-1')({pcm: Buffer.alloc(4).toString('base64')});
+  await firstReplay;
+  assert.equal(playbacks, savedHeard, 'the superseded reply cannot start playing');
+  assert.deepEqual(replayState(), [['Play', false], ['Loading…', true]], 'a stale reply cannot reset another row');
+  pendingReplay.get('saved-2')({pcm: Buffer.alloc(8196).toString('base64')});
+  await secondReplay;
+  assert.equal(playbacks, savedHeard + 2, 'playing a saved announcement schedules its audio');
+  assert.deepEqual(replayState(), [['Play', false], ['Playing…', true]]);
+  sources.at(-2).onended?.();
+  assert.deepEqual(replayState(), [['Play', false], ['Playing…', true]], 'intermediate audio chunks do not reset the row');
+  sources.at(-1).onended?.();
+  assert.deepEqual(replayState(), [['Play', false], ['Play', false]], 'the row resets when its audio finishes');
+
+  hass.callWS = async () => ({pcm: Buffer.alloc(4).toString('base64')});
+  await savedButtons()[0].onclick();
+  onEvent({...idle, announcements}); // A snapshot can replace the buttons during playback.
+  const [playingButton, focusedPlay] = savedButtons();
+  focusedPlay.focus();
+  assert.ok(card.shadowRoot.activeElement === focusedPlay, 'the second Play button is focused before the first finishes');
+  sources.at(-1).onended();
+  assert.ok(card.shadowRoot.activeElement === focusedPlay, 'the second Play button stays focused after the first finishes');
+  assert.ok(savedButtons()[0] === playingButton, 'the finished button is updated in place');
+  assert.deepEqual(replayState(), [['Play', false], ['Play', false]], 'the current first button resets after the snapshot');
 
   // A long replay must not block or get mistaken for a new live broadcast.
   hass.callWS = async () => ({pcm: Buffer.alloc(160000).toString('base64')});
-  await play.onclick();
+  await savedButtons()[0].onclick();
+  const supersededContext = card._audio.ctx;
+  const supersededSource = sources.at(-1);
+  await savedButtons()[1].onclick();
+  assert.equal(supersededContext.state, 'closed', 'switching recordings stops the previous replay');
+  supersededSource.onended?.();
+  assert.deepEqual(replayState(), [['Play', false], ['Playing…', true]], 'a stale end cannot reset the current row');
   const replayContext = card._audio.ctx;
   const beforeLive = playbacks;
   const firstLive = {type:'state', state:'listening', caller:'Kitchen', call_id:'first-live', kind:'broadcast'};

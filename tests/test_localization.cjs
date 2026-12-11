@@ -9,6 +9,7 @@ const {JSDOM} = require('jsdom');
   Object.defineProperty(w.navigator, 'mediaDevices', {value:{getUserMedia:async () => ({getTracks:() => []})}});
   const audioNode = () => ({connect() {}, disconnect() {}});
   let autoplayAllowed = false;
+  let lastSource;
   w.AudioContext = class {
     state = 'suspended';
     async resume() { if (autoplayAllowed) this.state = 'running'; }
@@ -16,6 +17,8 @@ const {JSDOM} = require('jsdom');
     createMediaStreamSource() { return audioNode(); }
     createScriptProcessor() { return audioNode(); }
     createGain() { return {...audioNode(), gain:{}}; }
+    createBuffer(_, length, rate) { return {duration:length/rate, getChannelData:() => new Float32Array(length)}; }
+    createBufferSource() { return lastSource = {...audioNode(), start() {}}; }
   };
   const french = JSON.parse(fs.readFileSync('custom_components/kiosk_phone_intercom/frontend/translations/fr.json', 'utf8'));
   let requested = 0;
@@ -82,6 +85,18 @@ const {JSDOM} = require('jsdom');
   assert.equal(card.shadowRoot.querySelector('.saved .kiosk div').firstChild.textContent, 'Cuisine · 5\u00a0s');
   assert.equal(cardText('.saved-transcript'), 'Dinner is ready');
   assert.equal(cardText('.saved button'), 'Écouter');
+  const normalCallWS = hass.callWS;
+  let reply;
+  hass.callWS = () => new Promise(resolve => { reply = resolve; });
+  const replay = card.shadowRoot.querySelector('.saved button').onclick();
+  assert.equal(cardText('.saved button'), 'Chargement…');
+  await flush();
+  reply({pcm:'AQA='});
+  await replay;
+  assert.equal(cardText('.saved button'), 'Lecture en cours…');
+  lastSource.onended();
+  assert.equal(cardText('.saved button'), 'Écouter');
+  hass.callWS = normalCallWS;
   card.shadowRoot.querySelector('.saved button').click();
   await flush();
   assert.equal(cardText('.error'), 'Cette annonce n’est plus enregistrée');

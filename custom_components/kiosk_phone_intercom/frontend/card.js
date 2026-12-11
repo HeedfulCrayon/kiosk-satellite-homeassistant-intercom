@@ -137,6 +137,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     }
   }
   _render() {
+    if (this._savedReplay) this._savedReplay.button = null;
     const card = document.createElement('ha-card');
     card.innerHTML = `<style>.box{padding:20px} h2{margin:0 0 12px;font-size:1.2em} .status{margin:10px 0} .kiosk{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0}.kiosk small{display:block;opacity:.75} button{font:inherit;border:0;border-radius:8px;padding:10px 16px;margin:4px 8px 4px 0;background:var(--primary-color);color:var(--text-primary-color)} button.end{background:var(--error-color,#b3261e);color:white} button:disabled{opacity:.5} button.ptt{touch-action:none;user-select:none;-webkit-user-select:none;min-height:55px} button.ptt.active{background:var(--success-color,#16764a);color:white} .error{color:var(--error-color,#b3261e)}</style><div class="box"><h2></h2><div class="status"></div><div class="buttons"></div><div class="error"></div></div>`;
     const callStyles = document.createElement('style');
@@ -215,7 +216,10 @@ class KioskPhoneIntercomCard extends HTMLElement {
           const row = document.createElement('div'); row.className = 'kiosk';
           const title = document.createElement('div');
           title.textContent = this._t('{caller} \u00b7 {seconds}s', {caller:item.name || this._t('Kiosk'), seconds:item.seconds});
-          const play = document.createElement('button'); play.textContent = this._t('Play'); play.disabled = this._busy || replayLoading;
+          const replay = this._savedReplay?.id === item.id ? this._savedReplay : null;
+          const play = document.createElement('button');
+          if (replay) replay.button = play;
+          this._updateSavedReplayButton(play, replay);
           play.onclick = () => this._playSaved(item.id);
           row.append(title, play); recording.append(row);
           if (item.text) {
@@ -467,9 +471,19 @@ class KioskPhoneIntercomCard extends HTMLElement {
     const rtt = m.rtt === null ? this._t('not measured') : this._t('about {rtt} ms', {rtt:Math.round(m.rtt)});
     node.textContent = this._t('Audio acknowledgement: {rtt}. Microphone chunks dropped: {mic}. Playback restarts: {restarts}; chunks dropped: {drops}. Restarts can include normal pauses.', {rtt, mic:m.micDrops, restarts:m.playbackRestarts, drops:m.playbackDrops});
   }
+  _isSavedReplayPlaying(replay) {
+    return !!replay?.playing && this._audio?.ctx?.state === 'running';
+  }
+  _updateSavedReplayButton(button, replay) {
+    const playing = this._isSavedReplayPlaying(replay);
+    button.textContent = this._t(replay?.pending ? 'Loading\u2026' : playing ? 'Playing\u2026' : 'Play');
+    button.disabled = this._busy || !!replay?.pending || playing;
+  }
   async _playSaved(id) {
+    if (this._state !== 'idle' || (this._savedReplay?.id === id &&
+        (this._savedReplay.pending || this._isSavedReplayPlaying(this._savedReplay)))) return;
     if (this._savedReplay) this._closeAudio();
-    const request = this._savedReplay = {pending:true};
+    const request = this._savedReplay = {id, pending:true};
     this._error = ''; this._render();
     try {
       this._stopDrainingAudio();
@@ -478,7 +492,18 @@ class KioskPhoneIntercomCard extends HTMLElement {
       const result = await this._hass.callWS({type:'kiosk_phone_intercom/announcement', ...this._target(), announcement_id:id});
       if (this._savedReplay !== request || this._state !== 'idle') return;
       const binary = atob(result.pcm);
-      for (let offset = 0; offset < binary.length; offset += 8192) this._play(btoa(binary.slice(offset, offset + 8192)), true);
+      let lastSource;
+      for (let offset = 0; offset < binary.length; offset += 8192) {
+        lastSource = this._play(btoa(binary.slice(offset, offset + 8192)), true) || lastSource;
+      }
+      if (lastSource) {
+        request.playing = true;
+        lastSource.onended = () => {
+          if (this._savedReplay !== request) return;
+          request.playing = false;
+          if (request.button) this._updateSavedReplayButton(request.button, request);
+        };
+      }
     } catch(e) {
       if (this._savedReplay === request) request.error = {message:e.message || String(e)};
     } finally {
@@ -516,6 +541,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
       const source = ctx.createBufferSource(); source.buffer = buffer; source.connect(ctx.destination);
       source.start(this._nextPlay); this._nextPlay += buffer.duration;
       this._updateDiagnostics();
+      return source;
     } catch(e) {
       const error = {message:e.message || String(e), template:'Playback error: {error}'};
       if (saved && this._savedReplay) this._savedReplay.error = error;

@@ -19,6 +19,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     this._mode = 'ptt'; this._talking = false; this._talkReady = false; this._talkQueue = Promise.resolve(); this._callId = '';
     this._inviteStatus = ''; this._kind = 'call'; this._callerId = ''; this._replying = false; this._live = true; this._announcements = [];
     this._pendingPlayback = []; this._drainingAudio = null; this._dismissedAnnouncement = null; this._savedReplay = null;
+    this._announcementDelete = null;
     this._audibleAnnouncements = false;
     this._onBlur = () => { if (this._mode === 'ptt') this._setTalking(false); };
     this._onVisibility = () => {
@@ -95,6 +96,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     window.removeEventListener('blur', this._onBlur);
     this._setTalking(false);
     this._closeAudio();
+    this._announcementDelete = null;
     if (this._sub) { this._sub(); this._sub = null; }
   }
   async _subscribe() {
@@ -119,13 +121,17 @@ class KioskPhoneIntercomCard extends HTMLElement {
       this._live = e.live !== false;
       this._audibleAnnouncements = e.audible_announcements !== false;
       this._announcements = Array.isArray(e.announcements) ? e.announcements : [];
+      const isSaved = id => this._announcements.some(item => item.id === id);
+      if (this._announcementDelete && (e.state !== 'idle' || !isSaved(this._announcementDelete.id))) {
+        this._announcementDelete = null;
+      }
       this._kiosks = Array.isArray(e.kiosks) ? e.kiosks : []; this._reason = e.reason || '';
       // Reply replaces the announcement with an outgoing call. The idle
       // event in between must not drop the microphone just acquired.
       if (e.state === 'idle' && previous !== 'idle' && !this._replying) {
         this._closeAudio(previous === 'listening' && this._reason === 'Announcement ended');
       }
-      if (previous === 'idle' && e.state !== 'idle' && this._savedReplay) this._closeAudio();
+      if (this._savedReplay && (e.state !== 'idle' || !isSaved(this._savedReplay.id))) this._closeAudio();
       if (!['idle', 'listening'].includes(e.state)) this._stopDrainingAudio();
       if (e.state === 'in_call' && previous !== 'in_call' && this._mode === 'handsfree') this._setTalking(true);
       // Roster and transcript updates are only shown in idle. Neither should
@@ -136,12 +142,17 @@ class KioskPhoneIntercomCard extends HTMLElement {
       if (this._state === 'listening' && this._live !== false) this._ensurePlayback();
     }
   }
-  _render() {
+  _render(focus = this.shadowRoot.activeElement?.dataset) {
     const card = document.createElement('ha-card');
     card.innerHTML = `<style>.box{padding:20px} h2{margin:0 0 12px;font-size:1.2em} .status{margin:10px 0} .kiosk{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0}.kiosk small{display:block;opacity:.75} button{font:inherit;border:0;border-radius:8px;padding:10px 16px;margin:4px 8px 4px 0;background:var(--primary-color);color:var(--text-primary-color)} button.end{background:var(--error-color,#b3261e);color:white} button:disabled{opacity:.5} button.ptt{touch-action:none;user-select:none;-webkit-user-select:none;min-height:55px} button.ptt.active{background:var(--success-color,#16764a);color:white} .error{color:var(--error-color,#b3261e)}</style><div class="box"><h2></h2><div class="status"></div><div class="buttons"></div><div class="error"></div></div>`;
     const callStyles = document.createElement('style');
     callStyles.textContent = `
       .saved-transcript{margin:0 0 12px;color:var(--secondary-text-color);overflow-wrap:anywhere;white-space:pre-wrap}
+      .saved .kiosk{flex-wrap:wrap}
+      .saved-actions{display:flex;flex-wrap:wrap;gap:8px}
+      .saved-actions button{margin:0}
+      .saved-actions button.secondary{color:var(--primary-text-color);background:var(--secondary-background-color,#e9edef)}
+      .saved-actions button[aria-disabled=true]{opacity:.5}
       button.enable-audio{font-size:.9em;padding:6px 10px;color:var(--primary-text-color);background:var(--secondary-background-color,#e9edef)}
       .call-focus .box{padding:0 0 20px}
       .call-focus .call-hero{padding:24px 20px 18px;text-align:center;background:color-mix(in srgb,var(--primary-color,#03a9f4) 12%,var(--ha-card-background,var(--card-background-color,#fff)))}
@@ -210,18 +221,50 @@ class KioskPhoneIntercomCard extends HTMLElement {
       if (this._announcements.length) {
         const saved = document.createElement('div'); saved.className = 'saved';
         const savedHeading = document.createElement('h3'); savedHeading.textContent = this._t('Saved announcements'); saved.append(savedHeading);
+        savedHeading.tabIndex = -1;
         for (const item of this._announcements) {
           const recording = document.createElement('div');
           const row = document.createElement('div'); row.className = 'kiosk';
           const title = document.createElement('div');
           title.textContent = this._t('{caller} \u00b7 {seconds}s', {caller:item.name || this._t('Kiosk'), seconds:item.seconds});
-          const play = document.createElement('button'); play.textContent = this._t('Play'); play.disabled = this._busy || replayLoading;
-          play.onclick = () => this._playSaved(item.id);
-          row.append(title, play); recording.append(row);
+          const deletion = this._announcementDelete?.id === item.id ? this._announcementDelete : null;
+          const actions = document.createElement('div'); actions.className = 'saved-actions';
+          const action = (key, text, fn, cls = '') => {
+            const button = document.createElement('button');
+            button.type = 'button'; button.textContent = this._t(text); button.className = cls;
+            button.dataset.announcementId = item.id; button.dataset.announcementAction = key;
+            button.onclick = fn; actions.append(button);
+            return button;
+          };
+          const focusAction = announcementAction => ({announcementId:item.id, announcementAction});
+          const play = action('play', 'Play', () => this._playSaved(item.id));
+          play.disabled = this._busy || replayLoading || !!deletion?.pending;
+          if (deletion && !deletion.error) {
+            const prompt = document.createElement('small');
+            prompt.textContent = this._t('Delete this saved announcement?'); title.append(prompt);
+            const cancel = action('cancel', 'Cancel', () => {
+              this._announcementDelete = null;
+              this._render(focusAction('delete'));
+            }, 'secondary');
+            cancel.disabled = !!deletion.pending;
+            const confirm = action('confirm', 'Delete permanently', () => this._deleteSaved(deletion), 'end');
+            if (deletion.pending) confirm.setAttribute('aria-disabled', 'true');
+          } else {
+            const remove = action('delete', 'Delete', () => {
+              this._announcementDelete = {id:item.id};
+              this._render(focusAction('cancel'));
+            }, 'secondary');
+            remove.disabled = !!this._announcementDelete?.pending;
+          }
+          row.append(title, actions); recording.append(row);
           if (item.text) {
             const transcript = document.createElement('p'); transcript.className = 'saved-transcript';
             transcript.textContent = item.text;
             recording.append(transcript);
+          }
+          if (deletion?.error) {
+            const error = document.createElement('p'); error.className = 'error'; error.setAttribute('role', 'alert');
+            error.textContent = this._errorText(deletion.error); recording.append(error);
           }
           saved.append(recording);
         }
@@ -276,6 +319,12 @@ class KioskPhoneIntercomCard extends HTMLElement {
       details.append(summary, report); box.append(details);
     }
     this.shadowRoot.replaceChildren(card);
+    if (focus?.announcementId && this._state === 'idle') {
+      const buttons = [...card.querySelectorAll('.saved-actions button:not(:disabled)')];
+      const matching = buttons.find(b => b.dataset.announcementId === focus.announcementId &&
+        b.dataset.announcementAction === focus.announcementAction);
+      (matching || buttons.find(b => b.dataset.announcementAction === 'delete') || card.querySelector('.saved h3'))?.focus();
+    }
     this._updateDiagnostics(true);
   }
   _setTalking(on) {
@@ -469,7 +518,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
   }
   async _playSaved(id) {
     if (this._savedReplay) this._closeAudio();
-    const request = this._savedReplay = {pending:true};
+    const request = this._savedReplay = {id, pending:true};
     this._error = ''; this._render();
     try {
       this._stopDrainingAudio();
@@ -483,6 +532,20 @@ class KioskPhoneIntercomCard extends HTMLElement {
       if (this._savedReplay === request) request.error = {message:e.message || String(e)};
     } finally {
       if (this._savedReplay === request) { request.pending = false; this._render(); }
+    }
+  }
+  async _deleteSaved(request) {
+    if (this._state !== 'idle' || this._announcementDelete !== request || request.pending) return;
+    request.pending = true;
+    this._render({announcementId:request.id, announcementAction:'confirm'});
+    try {
+      await this._hass.callWS({type:'kiosk_phone_intercom/delete_announcement', ...this._target(), announcement_id:request.id});
+      // The bridge publishes the updated list to all open cards.
+    } catch (e) {
+      if (this._announcementDelete !== request) return;
+      request.pending = false;
+      request.error = {message:e.message || String(e), template:'Could not delete the announcement: {error}'};
+      this._render({announcementId:request.id, announcementAction:'delete'});
     }
   }
   _play(encoded, saved = false) {

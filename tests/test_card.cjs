@@ -212,7 +212,8 @@ const { JSDOM } = require('jsdom');
   assert.doesNotMatch(card.shadowRoot.textContent, /Enable announcement audio/, 'text-only mode does not ask to enable audio');
   onEvent({...idle, announcements});
   assert.match(card.shadowRoot.textContent, /Saved announcements/);
-  assert.equal(card.shadowRoot.querySelectorAll('.saved button').length, 2);
+  assert.deepEqual([...card.shadowRoot.querySelectorAll('.saved button')].map(b => b.textContent),
+    ['Play', 'Delete', 'Play', 'Delete']);
   assert.equal(card.shadowRoot.querySelector('.saved p'), null, 'playback is available before transcription');
 
   const spoken = 'Dinner is ready. <b>Come downstairs!</b>';
@@ -307,6 +308,58 @@ const { JSDOM } = require('jsdom');
   finishHidden({pcm: frame.pcm});
   await hiddenReplay;
   assert.equal(playbacks, playbacksAfterCancel, 'a cancelled replay cannot start from its stale response');
+
+  const savedButton = label => [...card.shadowRoot.querySelectorAll('.saved button')].find(b => b.textContent === label);
+  const deletions = [];
+  const withTranscript = [{...announcements[0], text:spoken}, announcements[1]];
+  hass.callWS = async message => {
+    if (message.type === 'kiosk_phone_intercom/announcement') return {pcm: frame.pcm};
+    deletions.push({...message});
+    throw new Error('Try again later');
+  };
+  onEvent({...idle, announcements:withTranscript});
+  savedButton('Delete').click();
+  assert.match(card.shadowRoot.textContent, /Delete this saved announcement\?/);
+  assert.equal(card.shadowRoot.activeElement, savedButton('Cancel'));
+  savedButton('Cancel').click();
+  assert.equal(card.shadowRoot.activeElement, savedButton('Delete'));
+  assert.equal(deletions.length, 0, 'cancel does not send a delete command');
+  assert.equal(card.shadowRoot.querySelector('.saved-transcript').textContent, spoken);
+  savedButton('Delete').click();
+  // A transcript arriving during confirmation does not change the selection.
+  onEvent({...idle, announcements:withTranscript});
+  await savedButton('Delete permanently').onclick();
+  assert.deepEqual(deletions, [{type:'kiosk_phone_intercom/delete_announcement', entry_id:'phone-entry', announcement_id:'saved-1'}]);
+  assert.match(card.shadowRoot.textContent, /Could not delete the announcement: Try again later/);
+  assert.equal(card.shadowRoot.querySelector('.saved-transcript').textContent, spoken);
+
+  hass.callWS = async message => {
+    if (message.type === 'kiosk_phone_intercom/announcement') return {pcm: frame.pcm};
+    assert.equal(message.announcement_id, 'saved-1');
+    onEvent({...idle, announcements:[announcements[1]]});
+  };
+  await savedButton('Play').onclick();
+  const deletedContext = card._audio.ctx;
+  savedButton('Delete').click();
+  await savedButton('Delete permanently').onclick();
+  assert.equal(deletedContext.state, 'closed', 'deleting the playing recording stops its audio');
+  assert.equal(card.shadowRoot.querySelector('.saved-transcript'), null);
+  assert.equal(card.shadowRoot.querySelectorAll('.saved .kiosk').length, 1);
+  assert.match(card.shadowRoot.querySelector('.saved').textContent, /Office/);
+  assert.ok(!savedButton('Play').disabled, 'another recording can still be played');
+
+  let rejectDeletion;
+  hass.callWS = () => new Promise((_, reject) => { rejectDeletion = reject; });
+  savedButton('Delete').click();
+  const pendingDelete = savedButton('Delete permanently').onclick();
+  onEvent({type:'state', state:'in_call', caller:'Kitchen', call_id:'during-delete'});
+  const talkButton = card.shadowRoot.querySelector('button.ptt');
+  rejectDeletion(new Error('Late deletion error'));
+  await pendingDelete;
+  assert.equal(card.shadowRoot.querySelector('button.ptt'), talkButton);
+  onEvent({...idle, announcements:[announcements[1]]});
+  assert.doesNotMatch(card.shadowRoot.textContent, /Late deletion error/);
+
   Object.defineProperty(w, 'isSecureContext', {value:false, configurable:true});
   onEvent({...firstLive, call_id:'insecure'});
   assert.doesNotMatch(card.shadowRoot.textContent, /Enable announcement audio/);

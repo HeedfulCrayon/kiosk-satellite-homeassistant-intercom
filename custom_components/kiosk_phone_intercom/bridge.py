@@ -84,6 +84,7 @@ class SavedAnnouncement:
     pcm: bytes
     audible: bool = True
     text: str = ''
+    deleted: bool = False  # Explicit removal only; cache eviction does not cancel delivery.
 
     @property
     def seconds(self):
@@ -532,6 +533,15 @@ class Bridge:
             if item.announcement_id == announcement_id:
                 return item.pcm
         return None
+
+    def delete_announcement(self, announcement_id):
+        for index, item in enumerate(self.saved_announcements):
+            if item.announcement_id == announcement_id:
+                item.deleted = True
+                del self.saved_announcements[index]
+                self._publish_state()
+                return True
+        return False
 
     def set_transcript(self, announcement_id, text):
         for item in self.saved_announcements:

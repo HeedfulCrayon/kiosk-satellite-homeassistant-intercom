@@ -22,7 +22,7 @@ def speech(text):
                           input=wav, stdout=subprocess.PIPE, check=True).stdout
 
 
-async def announcements(page, instance, entry, dash, card, mark_audio):
+async def announcements(page, instance, entry, dash, card, mark_audio, *, verify_deletion=False):
     from homeassistant.helpers import entity_registry as er
 
     live_pcm, saved_pcm = await asyncio.gather(
@@ -84,8 +84,42 @@ async def announcements(page, instance, entry, dash, card, mark_audio):
     status = (await card.locator('.error').inner_text()).strip()
     assert status in ('', 'Announcement ended'), status
     assert any('announcement' in json.dumps(push).lower() for push in instance.push)
+    if verify_deletion:
+        await delete_saved_announcement(page, instance, entry, card, live_pcm)
     await caption(page, 'Done · Phone and kiosk are simulated; transcription was not enabled', 2.65)
     print('Verified announcements walkthrough: live UI, dismiss, saved PCM, replay UI and mock push', flush=True)
 
 
-SCENARIOS = {'setup': setup_only, 'announcements': announcements}
+async def delete_saved_announcement(page, instance, entry, card, retained_pcm):
+    bridge = instance.hass.data[COMPONENT]['entries'][entry.entry_id]['bridge']
+    retained, removed = bridge.snapshot()['announcements']
+    play = card.get_by_role('button', name='Play', exact=True)
+    delete = card.get_by_role('button', name='Delete', exact=True)
+    confirm = card.get_by_role('button', name='Delete permanently', exact=True)
+    await expect(delete).to_have_count(2)
+    await caption(page, '5. Each saved announcement has its own Delete button', 2)
+    await delete.last.click()
+    await expect(confirm).to_be_visible()
+    await caption(page, 'Cancel keeps the recording', 1.4)
+    await card.get_by_role('button', name='Cancel', exact=True).click()
+    await expect(delete).to_have_count(2)
+    assert bridge.snapshot()['announcements'] == [retained, removed]
+    await delete.last.click()
+    await caption(page, 'Confirm to remove only the selected recording', 1.4)
+    await confirm.click()
+    await expect(play).to_have_count(1)
+    assert bridge.snapshot()['announcements'] == [retained]
+    assert bridge.announcement_pcm(removed['id']) is None
+    assert bridge.announcement_pcm(retained['id']) == retained_pcm
+    await caption(page, 'One recording removed; the other is still available', 2)
+    await page.reload(wait_until='domcontentloaded')
+    await expect(play).to_have_count(1)
+    await caption(page, 'Reloaded dashboard · the deleted recording stays gone', 2)
+    print('Verified cancellation, per-recording deletion, retained audio and dashboard reload', flush=True)
+
+
+async def announcement_deletion(page, instance, entry, dash, card, mark_audio):
+    await announcements(page, instance, entry, dash, card, mark_audio, verify_deletion=True)
+
+
+SCENARIOS = {'setup': setup_only, 'announcements': announcements, 'announcement-deletion': announcement_deletion}

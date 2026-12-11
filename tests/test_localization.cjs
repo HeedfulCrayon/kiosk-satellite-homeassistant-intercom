@@ -102,7 +102,7 @@ const {JSDOM} = require('jsdom');
   card.shadowRoot.querySelector('.saved button').click();
   await flush();
   assert.equal(cardText('.error'), 'Cette annonce n’est plus enregistrée');
-  const savedButton = name => [...card.shadowRoot.querySelectorAll('.saved button')].find(b => b.textContent === name);
+  const savedButton = name => [...card.shadowRoot.querySelectorAll('.saved button')].find(b => (b.getAttribute('aria-label') || b.textContent) === name);
   assert.ok(savedButton('Supprimer'));
   savedButton('Supprimer').click();
   assert.match(card.shadowRoot.textContent, /Supprimer cette annonce enregistrée \?/);

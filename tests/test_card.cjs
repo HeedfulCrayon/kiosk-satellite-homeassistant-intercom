@@ -239,6 +239,8 @@ const { JSDOM } = require('jsdom');
   assert.equal(deleteButtons.length, announcements.length, 'each saved recording has its own Delete button');
   for (const button of deleteButtons) {
     assert.ok(button.matches('.end'), 'Delete uses the red destructive action style');
+    assert.equal(button.textContent, '', 'Delete is shown as an icon, not visible text');
+    assert.equal(button.getAttribute('aria-label'), 'Delete');
     assert.equal(button.querySelector('ha-icon')?.getAttribute('icon'), 'mdi:delete');
     assert.equal(button.querySelector('ha-icon')?.getAttribute('aria-hidden'), 'true');
   }
@@ -404,7 +406,7 @@ const { JSDOM } = require('jsdom');
   await hiddenReplay;
   assert.equal(playbacks, playbacksAfterCancel, 'a cancelled replay cannot start from its stale response');
 
-  const savedButton = label => [...card.shadowRoot.querySelectorAll('.saved button')].find(b => b.textContent === label);
+  const savedButton = label => [...card.shadowRoot.querySelectorAll('.saved button')].find(b => (b.getAttribute('aria-label') || b.textContent) === label);
   const deletions = [];
   const withTranscript = [{...announcements[0], text:spoken}, announcements[1]];
   hass.callWS = async message => {

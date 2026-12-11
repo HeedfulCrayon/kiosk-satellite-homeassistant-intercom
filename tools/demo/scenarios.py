@@ -81,6 +81,8 @@ async def announcements(page, instance, entry, dash, card, mark_audio, *, verify
     if verify_controls:
         await expect(play).to_have_count(2)
         await expect(play.last.locator('ha-icon[icon="mdi:play"]')).to_be_visible()
+        await expect(card.locator('.error')).to_be_empty()
+        await caption(page, 'The saved recording appears without an end message', 1.8)
     replay_start = time.monotonic()
     await play.last.click()
     if verify_controls:
@@ -97,7 +99,7 @@ async def announcements(page, instance, entry, dash, card, mark_audio, *, verify
         await caption(page, 'Replaying the saved audio from Kitchen Kiosk', 5.3)
     mark_audio('replay', replay_start)
     status = (await card.locator('.error').inner_text()).strip()
-    assert status in ('', 'Announcement ended'), status
+    assert status == '' or (not verify_controls and status == 'Announcement ended'), status
     assert any('announcement' in json.dumps(push).lower() for push in instance.push)
     await caption(page, 'Done · Phone and kiosk are simulated; transcription was not enabled', 2.65)
     print('Verified announcements walkthrough: live UI, dismiss, saved PCM, replay UI and mock push', flush=True)

@@ -163,7 +163,9 @@ const { JSDOM } = require('jsdom');
   assert.equal(messages.at(-1).action, 'hangup');
   assert.equal(messages.at(-1).call_id, 'announcement');
   onEvent({type:'state', state:'idle', caller:'', reason:'Announcement ended'});
-  assert.match(card.shadowRoot.textContent, /Announcement ended/);
+  assert.equal(card.shadowRoot.querySelector('.error').textContent, '', 'a normal announcement end does not show a footer');
+  onEvent({type:'state', state:'idle', caller:'', reason:'Audio connection lost'});
+  assert.equal(card.shadowRoot.querySelector('.error').textContent, 'Audio connection lost', 'connection failures are still visible');
 
   autoplayBlocked = true;
   stoppedContext = false;

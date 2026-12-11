@@ -3,6 +3,7 @@ const MAX_AUDIO_IN_FLIGHT = 6;
 const MAX_AUDIO_QUEUED = 6;
 const PLAYBACK_AHEAD_SECONDS = 0.18;
 const MAX_PLAYBACK_AHEAD_SECONDS = 0.75;
+const ANNOUNCEMENT_ENDED = 'Announcement ended';
 const KIOSK_STATUS_LABELS = {
   ready:'Ready', checking:'Checking\u2026', off:'Intercom off', key:'Different intercom key',
   tls:'Encryption mismatch', dnd:'Do not disturb', unreachable:'Unreachable',
@@ -49,7 +50,8 @@ class KioskPhoneIntercomCard extends HTMLElement {
     this._error = {message:error.message || String(error), template};
   }
   _errorText(details = this._error) {
-    if (!details) return this._t(this._reason || '');
+    // A normal completion still drives audio draining, but is not a footer message.
+    if (!details) return this._reason === ANNOUNCEMENT_ENDED ? '' : this._t(this._reason || '');
     const {message, template} = details;
     // The WebSocket API supplies readiness failures as a message plus a status code.
     const status = /^Kiosk is not ready: (.+)$/.exec(message)?.[1];
@@ -123,7 +125,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
       // Reply replaces the announcement with an outgoing call. The idle
       // event in between must not drop the microphone just acquired.
       if (e.state === 'idle' && previous !== 'idle' && !this._replying) {
-        this._closeAudio(previous === 'listening' && this._reason === 'Announcement ended');
+        this._closeAudio(previous === 'listening' && this._reason === ANNOUNCEMENT_ENDED);
       }
       if (previous === 'idle' && e.state !== 'idle' && this._savedReplay) this._closeAudio();
       if (!['idle', 'listening'].includes(e.state)) this._stopDrainingAudio();

@@ -80,7 +80,7 @@ const {JSDOM} = require('jsdom');
   await panel._load();
   assert.equal(panel.shadowRoot.querySelector('.call-state').textContent, 'Annonce');
   onEvent({type:'state', state:'idle', reason:'Announcement ended', announcements:[{id:'saved', name:'Cuisine', seconds:5, text:'Dinner is ready'}]});
-  assert.equal(cardText('.error'), 'Annonce terminée');
+  assert.equal(cardText('.error'), '', 'normal completion is also hidden in French');
   assert.equal(cardText('.saved h3'), 'Annonces enregistrées');
   assert.equal(card.shadowRoot.querySelector('.saved .kiosk div').firstChild.textContent, 'Cuisine · 5\u00a0s');
   assert.equal(cardText('.saved-transcript'), 'Dinner is ready');

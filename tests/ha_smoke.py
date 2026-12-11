@@ -25,6 +25,7 @@ from homeassistant.components.zeroconf.models import HaAsyncZeroconf, HaZeroconf
 from zeroconf import IPVersion
 from homeassistant.setup import async_setup_component
 from custom_components.kiosk_phone_intercom.auth import TokenVerifier, issue, fingerprint
+from custom_components.kiosk_phone_intercom.bridge import SavedAnnouncement
 from custom_components.kiosk_phone_intercom.mdns import Announcer, announcement
 
 KEY = 'test-key-not-a-real-secret'
@@ -204,7 +205,7 @@ async def main():
         live_id = setting_id('switch', 'play_announcements_live')
         assert live_id and hass.states.get(live_id).state == 'on'
         await hass.services.async_call('switch', 'turn_off', {'entity_id': live_id}, blocking=True)
-        saved = SimpleNamespace(name='Cuisine', announcement_id='saved', pcm=b'', audible=False)
+        saved = SavedAnnouncement('saved', 'kiosk123', 'Cuisine', b'', audible=False)
         with patch('custom_components.kiosk_phone_intercom.transcribe_pcm', return_value=''):
             await bridge.on_announcement(saved)
         assert notifications[-1]['title'] == 'Annonce interphone'
@@ -518,7 +519,75 @@ async def main():
                     await phone.send_json({'id':13, 'type':'kiosk_phone_intercom/announcement', 'announcement_id':recording['id']})
                     result = await next_matching(phone, lambda x:x.get('id')==13 and x.get('type')=='result')
                     assert result['success'] and base64.b64decode(result['result']['pcm']) == broadcast_pcm
+                    delete = {'type':'kiosk_phone_intercom/delete_announcement', 'entry_id':entry.entry_id,
+                              'announcement_id':recording['id']}
+                    async with session.ws_connect(f'http://127.0.0.1:{ha_port}/api/websocket') as denied:
+                        await denied.receive_json()
+                        await denied.send_json({'type':'auth','access_token':other_token})
+                        assert (await denied.receive_json())['type']=='auth_ok'
+                        await denied.send_json({'id':1, **delete})
+                        result = await next_matching(denied, lambda x:x.get('id') == 1)
+                        assert not result['success'] and result['error']['code'] == 'unauthorized', result
+
+                    async with session.ws_connect(f'http://127.0.0.1:{ha_port}/api/websocket') as other_card:
+                        await other_card.receive_json()
+                        await other_card.send_json({'type':'auth','access_token':access})
+                        assert (await other_card.receive_json())['type']=='auth_ok'
+                        await other_card.send_json({'id':1, 'type':'kiosk_phone_intercom/subscribe',
+                                                    'entry_id':entry.entry_id})
+                        before = (await next_matching(other_card, lambda x:x.get('type') == 'event'))['event']
+                        remaining = [item for item in before['announcements'] if item['id'] != recording['id']]
+                        assert len(remaining) == 2 and len(before['announcements']) == 3
+                        await phone.send_json({'id':14, **delete})
+                        result = await next_matching(phone, lambda x:x.get('id') == 14)
+                        assert result['success'], result
+                        after = (await next_matching(other_card, lambda x:x.get('type') == 'event'))['event']
+                        assert after['announcements'] == remaining
+
+                    async def saved_command(msg_id, payload):
+                        await phone.send_json({'id':msg_id, **payload})
+                        return await next_matching(phone, lambda x:x.get('id') == msg_id)
+
+                    assert bridge.set_transcript(recording['id'], 'Late transcript') is None
+                    result = await saved_command(15, {**delete, 'type':'kiosk_phone_intercom/announcement'})
+                    assert not result['success'] and result['error']['code'] == 'not_found', result
+                    result = await saved_command(16, delete)
+                    assert not result['success'] and result['error']['code'] == 'not_found', result
+                    result = await saved_command(17, {**delete, 'type':'kiosk_phone_intercom/announcement',
+                                                      'announcement_id':remaining[0]['id']})
+                    assert result['success'] and base64.b64decode(result['result']['pcm']) == broadcast_pcm
                     await select_provider(stt_entity)
+
+                    # Delete while text-only recognition is waiting, not after its push.
+                    notifications.clear()
+                    finish_recognition.clear()
+                    recognition_started = asyncio.get_running_loop().create_future()
+
+                    async def recognize_pending_recording(metadata, stream):
+                        recognition_started.set_result(asyncio.current_task())
+                        return await recognize(metadata, stream)
+
+                    engine.async_process_audio_stream = recognize_pending_recording
+                    with patch('custom_components.kiosk_phone_intercom.transcript.async_get_speech_to_text_engine', return_value=engine):
+                        try:
+                            await send_broadcast('delete-during-recognition')
+                            delivery = await asyncio.wait_for(recognition_started, 5)
+                            saved = await next_matching(phone, lambda x:
+                                len(x.get('event', {}).get('announcements', [])) == len(remaining) + 1)
+                            *previous, pending_recording = saved['event']['announcements']
+                            assert previous == remaining
+                            assert pending_recording['text'] == '' and not notifications
+                            await phone.send_json({'id':18, **delete, 'announcement_id':pending_recording['id']})
+                            await next_matching(phone, lambda x: x.get('event', {}).get('announcements') == remaining)
+                            result = await next_matching(phone, lambda x: x.get('id') == 18)
+                            assert result['success'], result
+                        finally:
+                            finish_recognition.set()
+                        # Wait for the whole delivery task, including any blocking notify call.
+                        await asyncio.wait_for(delivery, 5)
+                    assert bridge.snapshot()['announcements'] == remaining
+                    assert not notifications, 'Deleted announcement sent a late Companion push'
+                    print('PASS: deleting a text-only announcement during recognition suppresses its push and keeps it removed')
                     await hass.services.async_call('switch', 'turn_on', {'entity_id': dnd_id}, blocking=True)
             # Migrate both old switch settings without opting a phone into audio sharing.
             for previously_enabled in (True, False):
@@ -628,7 +697,7 @@ async def main():
             assert path not in hass.data[LOVELACE_DATA].dashboards
             assert (await existing.async_load(False))['views'][0]['title'] == 'Existing view'
             assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
-            print('PASS: setup, dashboard preservation and removal, upgrade, multiple phone routing, calls, audio and broadcast transcription')
+            print('PASS: setup, dashboard preservation and removal, upgrade, multiple phone routing, calls, audio, broadcast transcription and deletion')
         finally:
             if hass.config_entries.async_get_entry(entry.entry_id):
                 await hass.config_entries.async_unload(entry.entry_id)

@@ -50,7 +50,8 @@ async def async_setup(hass, config):
         StaticPathConfig('/kiosk_phone_intercom/frontend-translations', str(Path(__file__).parent / 'frontend' / 'translations'), False),
         StaticPathConfig('/kiosk_phone_intercom/icon.png', str(Path(__file__).parent / 'brand' / 'icon.png'), False),
     ])
-    for handler in (ws_subscribe, ws_action, ws_audio, ws_talk, ws_call, ws_announcement, ws_management):
+    for handler in (ws_subscribe, ws_action, ws_audio, ws_talk, ws_call, ws_announcement,
+                    ws_delete_announcement, ws_management):
         websocket_api.async_register_command(hass, handler)
     data = hass.data.setdefault(DOMAIN, {})
     data['management_panel_available'] = False
@@ -173,6 +174,8 @@ async def async_setup_entry(hass, entry):
             }, blocking=True)
 
     async def on_saved(saved):
+        if saved.deleted:
+            return
         text = ''
         entity_id = entry.data.get(STT_ENTITY) or ''
         if entity_id:
@@ -183,13 +186,17 @@ async def async_setup_entry(hass, entry):
                 _LOGGER.warning('Announcement transcription timed out')
             except Exception:
                 _LOGGER.exception('Could not transcribe an announcement')
-            if text:
-                bridge.set_transcript(saved.announcement_id, text)
+        if saved.deleted:
+            return
+        if text:
+            bridge.set_transcript(saved.announcement_id, text)
         if saved.audible:
             return
         translated = await _notification_translations(hass)
         title, message, data = saved_announcement_notification(entry, saved.name, saved.announcement_id, text, translated)
         async with notification_lock:
+            if saved.deleted:
+                return
             await hass.services.async_call('notify', notification_service(), {
                 'title': title, 'message': message, 'data': data,
             }, blocking=True)
@@ -417,6 +424,21 @@ async def ws_announcement(hass, connection, msg):
         connection.send_error(msg['id'], 'not_found', 'That announcement is no longer saved')
         return
     connection.send_result(msg['id'], {'pcm': base64.b64encode(pcm).decode()})
+
+
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/delete_announcement',
+                                  probatio.Required('announcement_id'): str,
+                                  probatio.Optional('entry_id'): str,
+                                  probatio.Optional('dashboard_path'): str})
+@callback
+def ws_delete_announcement(hass, connection, msg):
+    active = get_active(hass, connection, msg)
+    if not active:
+        return
+    if not active['bridge'].delete_announcement(msg['announcement_id']):
+        connection.send_error(msg['id'], 'not_found', 'That announcement is no longer saved')
+        return
+    connection.send_result(msg['id'])
 
 
 @websocket_api.websocket_command({'type': 'kiosk_phone_intercom/management', probatio.Optional('entry_id'): str})

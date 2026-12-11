@@ -222,6 +222,87 @@ async def test_phone_broadcast_sends_one_way_audio_and_ends(outgoing_env):
     assert not any(event.get('type') == 'audio' for event, _ in events)
 
 
+class AnnouncementTeardownRegression(AssertionError):
+    """Only the observed PR #23 teardown failures are expected to fail."""
+
+
+@pytest.mark.xfail(strict=True, raises=AnnouncementTeardownRegression,
+                   reason='PR #23: End cancels already accepted announcement audio')
+async def test_end_announcement_drains_accepted_audio_before_end(outgoing_env, monkeypatch):
+    bridge, _, _, state, _, received, _, _ = outgoing_env
+    state['invite_status'] = 'listening'
+    owner = object()
+    await bridge.place_broadcast(owner)
+    assert await asyncio.wait_for(received.get(), 2) == '{"type": "talk", "on": false}'
+
+    pcm = b'\x12\x00\x34\x00'
+    writing, release_pcm = asyncio.Event(), asyncio.Event()
+    send_bytes = ClientWebSocketResponse.send_bytes
+
+    async def pause_pcm(ws, data, *args, **kwargs):
+        writing.set()
+        await release_pcm.wait()
+        return await send_bytes(ws, data, *args, **kwargs)
+
+    monkeypatch.setattr(ClientWebSocketResponse, 'send_bytes', pause_pcm)
+    try:
+        await bridge.set_talk(owner, True, 1)
+        assert await asyncio.wait_for(received.get(), 2) == '{"type": "talk", "on": true}'
+        await bridge.send_pcm(owner, base64.b64encode(pcm).decode(), 1)
+        await asyncio.wait_for(writing.wait(), 2)
+        await bridge.set_talk(owner, False, 2)
+        ending = asyncio.create_task(bridge.end(owner=owner))
+        # Let End enter teardown, then let the healthy socket finish its write.
+        await asyncio.sleep(0)
+    finally:
+        release_pcm.set()
+    await asyncio.wait_for(ending, 3)
+
+    frame = await asyncio.wait_for(received.get(), 2)
+    if frame == '{"type": "end"}':
+        raise AnnouncementTeardownRegression('End arrived before the accepted speech')
+    assert frame == pcm
+    assert await asyncio.wait_for(received.get(), 2) == '{"type": "talk", "on": false}'
+    assert await asyncio.wait_for(received.get(), 2) == '{"type": "end"}'
+
+
+@pytest.mark.xfail(strict=True, raises=AnnouncementTeardownRegression,
+                   reason='PR #23: sender goes idle while the previous receiver is still busy')
+async def test_end_announcement_waits_before_offering_another_broadcast(outgoing_env, receiving_phones, monkeypatch):
+    bridge, discovery, _, _, _, _, _, _ = outgoing_env
+    discovery.peers.pop('living-room')
+    receiver, _ = await receiving_phones('hallway')
+    owner = object()
+    await bridge.place_broadcast(owner)
+    old_call = receiver.call
+    assert old_call is not None
+
+    ending_on_wire, release_end = asyncio.Event(), asyncio.Event()
+    send_json = ClientWebSocketResponse.send_json
+
+    async def pause_end(ws, payload, *args, **kwargs):
+        if payload.get('type') == 'end':
+            ending_on_wire.set()
+            await release_end.wait()
+        return await send_json(ws, payload, *args, **kwargs)
+
+    monkeypatch.setattr(ClientWebSocketResponse, 'send_json', pause_end)
+    ending = asyncio.create_task(bridge.end(owner=owner))
+    try:
+        await asyncio.wait_for(ending_on_wire.wait(), 2)
+        assert receiver.call is old_call
+        premature_idle = bridge.snapshot()['state'] == 'idle'
+    finally:
+        release_end.set()
+        await asyncio.wait_for(ending, 3)
+    await wait_for_state(receiver, state='idle')
+    await wait_for_state(bridge, state='idle')
+    await bridge.place_broadcast(owner)
+    assert receiver.call is not None and receiver.call is not old_call
+    if premature_idle:
+        raise AnnouncementTeardownRegression('Sender offered a new announcement while its previous receiver was still busy')
+
+
 async def test_broadcast_fans_out_to_phone_and_delayed_kiosk_without_displacing_busy_phone(outgoing_env, receiving_phones):
     bridge, _, peer, state, client, received, _, _ = outgoing_env
     state.update(invite_gate=asyncio.Event(), invite_started=asyncio.Event(), invite_status='listening')

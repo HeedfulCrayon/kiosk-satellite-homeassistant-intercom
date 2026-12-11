@@ -1,4 +1,6 @@
 """Shared settings for a phone's incoming-call notifications."""
+from hashlib import blake2s
+
 from homeassistant.helpers.entity import DeviceInfo
 
 from .const import DOMAIN
@@ -31,7 +33,6 @@ def notification_text(call, translations=None):
 def saved_announcement_notification(entry, name, announcement_id, text='', translations=None):
     """Notification for a saved announcement, optionally with its transcript."""
     translations = translations or {}
-    path = entry.data.get('dashboard_path', '/lovelace/intercom')
     if text:
         # Companion App interprets some exact message bodies as commands.
         title = translations.get('announcement_transcript_title', 'Announcement from {caller}').format(caller=name)
@@ -39,30 +40,28 @@ def saved_announcement_notification(entry, name, announcement_id, text='', trans
     else:
         title = translations.get('announcement_title', 'Intercom announcement')
         message = translations.get('announcement_saved_message', '{caller} made an announcement').format(caller=name)
-    data = {
-        'tag': f'kiosk-phone-intercom-{entry.entry_id}-{announcement_id}',
-        'clickAction': path,
-        'actions': [{'action': 'URI', 'title': translations.get('notification_open', 'Open'), 'uri': path}],
-    }
-    for setting, key in (('notification_channel', 'channel'), ('notification_vibration', 'vibrationPattern')):
-        if value := entry.options.get(setting, '').strip():
-            data[key] = value
-    if entry.options.get(STICKY, False):
-        data.update(persistent=True, sticky=True)
-    return title, message, data
+    return title, message, _dashboard_notification_data(entry, announcement_id, translations)
 
 
 def notification_data(entry, call, translations=None):
     """Build Companion app data using the latest settings for this phone."""
     translations = translations or {}
-    path = entry.data.get('dashboard_path', '/lovelace/intercom')
     action_title = (translations.get('announcement_dismiss', 'Dismiss') if getattr(call, 'kind', 'call') == 'broadcast'
                     else translations.get('notification_decline', 'Decline'))
+    data = _dashboard_notification_data(entry, call.action, translations)
+    data['actions'].append({'action': call.action, 'title': action_title, 'authenticationRequired': True})
+    return data
+
+
+def _dashboard_notification_data(entry, identifier, translations):
+    path = entry.data.get('dashboard_path', '/lovelace/intercom')
+    # The iOS relay uses tag as the APNs collapse ID, limited to 64 bytes.
+    digest = blake2s(f'{entry.entry_id}:{identifier}'.encode(), digest_size=16).hexdigest()
     data = {
-        'tag': f'kiosk-phone-intercom-{entry.entry_id}-{call.action}',
-        'clickAction': path,
-        'actions': [{'action': 'URI', 'title': translations.get('notification_open', 'Open'), 'uri': path},
-                    {'action': call.action, 'title': action_title, 'authenticationRequired': True}],
+        'tag': f'kiosk-phone-intercom-{digest}',
+        'url': path,  # iOS
+        'clickAction': path,  # Android
+        'actions': [{'action': 'URI', 'title': translations.get('notification_open', 'Open'), 'uri': path}],
     }
     for setting, key in (('notification_channel', 'channel'), ('notification_vibration', 'vibrationPattern')):
         if value := entry.options.get(setting, '').strip():

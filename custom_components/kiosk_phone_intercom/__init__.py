@@ -241,6 +241,7 @@ async def async_setup_entry(hass, entry):
                 await bridge.stop()
         raise HomeAssistantError(f'Cannot start LAN listener or discovery: {exc}') from exc
 
+    @callback
     def on_notification(event):
         c = bridge.call
         listening = c and c.kind == 'broadcast' and c.state == 'listening'

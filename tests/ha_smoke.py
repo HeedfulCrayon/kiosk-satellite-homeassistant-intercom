@@ -44,6 +44,90 @@ async def next_matching(ws, predicate):
     raise AssertionError('expected websocket message not seen')
 
 
+async def check_registered_companion_push(hass, ha_url, kiosk_port, access, user_id, pushes):
+    """Use real Mobile App registrations and notify services, with a local relay."""
+    from homeassistant.helpers import entity_registry as er
+
+    registrations = {}
+    flow_url = f'{ha_url}/api/config/config_entries/flow'
+    apps = {
+        'iOS': ('io.robbie.HomeAssistant', 'Apple', 'iPhone', '26.1'),
+        'Android': ('io.homeassistant.companion.android', 'Google', 'Pixel', '16'),
+    }
+    async with ClientSession(headers={'Authorization': f'Bearer {access}'}) as admin, ClientSession() as peer:
+        for os_name, (app_id, manufacturer, model, version) in apps.items():
+            async with admin.post(f'{ha_url}/api/mobile_app/registrations', json={
+                'app_id': app_id, 'app_name': 'Home Assistant', 'app_version': 'Test',
+                'device_id': f'test-{os_name}', 'device_name': f'Test {os_name}',
+                'manufacturer': manufacturer, 'model': model, 'os_name': os_name,
+                'os_version': version, 'supports_encryption': False,
+                'app_data': {'push_url': f'http://127.0.0.1:{kiosk_port}/push', 'push_token': f'mock-{os_name}'},
+            }) as response:
+                assert response.status == 201, await response.text()
+                registrations[os_name] = (await response.json())['webhook_id']
+        await hass.async_block_till_done()
+
+        for os_name, (app_id, _, _, _) in apps.items():
+            entry = next(e for e in hass.config_entries.async_entries('mobile_app')
+                         if e.data['webhook_id'] == registrations[os_name])
+            entity = next(e.entity_id for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+                          if e.domain == 'notify')
+            async with admin.post(flow_url, json={'handler': 'kiosk_phone_intercom'}) as response:
+                flow = await response.json()
+                assert flow['type'] == 'form', flow
+            bridge_port = free_port()
+            async with admin.post(f'{flow_url}/{flow["flow_id"]}', json={
+                'network': 'test-network', 'key': KEY, 'notify_entity': entity, 'port': bridge_port,
+                'display_name': f'Test {os_name}', 'user_id': user_id,
+            }) as response:
+                result = await response.json()
+                assert result['type'] == 'create_entry', result
+            await hass.async_block_till_done()
+            phone_id = result['result']['entry_id']
+            phone = hass.config_entries.async_get_entry(phone_id)
+            assert phone.state.value == 'loaded'
+            try:
+                call_id = f'test-{os_name}'
+                token = issue(KEY, call_id, 'kiosk123', secrets.token_urlsafe(9))
+                async with peer.post(f'http://127.0.0.1:{bridge_port}/api/intercom/call', json={
+                    'call': call_id, 'kind': 'call', 'from': {'id': 'kiosk123', 'name': 'Kitchen', 'port': kiosk_port},
+                }, headers={'Authorization': f'Bearer {token}'}) as response:
+                    assert (await response.json())['status'] == 'ringing'
+                push = await asyncio.wait_for(pushes.get(), 5)
+                assert push['registration_info']['app_id'] == app_id
+                assert push['push_token'] == f'mock-{os_name}'
+                assert push['message'] == 'Kitchen is calling'
+                data = push['data']
+                tag_bytes = len(data['tag'].encode('utf-8'))
+                assert tag_bytes <= 64
+                link_key = 'url' if os_name == 'iOS' else 'clickAction'
+                assert data[link_key] == data['actions'][0]['uri'] == phone.data['dashboard_path']
+                decline = data['actions'][1]
+                assert decline['title'] == 'Decline' and decline['authenticationRequired']
+                async with peer.post(f'{ha_url}/api/webhook/{registrations[os_name]}', json={
+                    'type': 'fire_event', 'data': {'event_type': 'mobile_app_notification_action',
+                                                  'event_data': {'action': decline['action']}},
+                }) as response:
+                    assert response.status == 200
+                clear = await asyncio.wait_for(pushes.get(), 5)
+                assert clear['registration_info']['app_id'] == app_id
+                assert clear['message'] == 'clear_notification' and clear['data']['tag'] == data['tag']
+                bridge = hass.data['kiosk_phone_intercom']['entries'][phone_id]['bridge']
+                assert bridge.call is None
+                await bridge.on_announcement(SavedAnnouncement(
+                    name='Kitchen', caller_id='kiosk123', announcement_id='saved', pcm=b'', audible=False))
+                announcement = await asyncio.wait_for(pushes.get(), 5)
+                assert announcement['registration_info']['app_id'] == app_id
+                assert announcement['message'] == 'Kitchen made an announcement'
+                assert announcement['data'][link_key] == phone.data['dashboard_path']
+                assert announcement['data']['tag'] != data['tag']
+                assert pushes.empty(), 'push must only reach the selected Companion registration'
+                print(f'PASS: {os_name} call and announcement pushes received by the local relay')
+                print(f'      Dashboard link, Decline, and matching clear ({tag_bytes}-byte call tag)')
+            finally:
+                await hass.config_entries.async_remove(phone_id)
+
+
 async def main():
     logging.basicConfig(level=logging.ERROR)
     with tempfile.TemporaryDirectory(prefix='kiosk-ha-test-') as tmp:
@@ -56,7 +140,7 @@ async def main():
         test_zc = HaAsyncZeroconf(zc=HaZeroconf(interfaces=['127.0.0.1'], ip_version=IPVersion.V4Only))
         hass.data[DATA_INSTANCE] = test_zc
         ha_port, bridge_port = free_port(), free_port()
-        ha = await bootstrap.async_from_config_dict({'homeassistant':{}, 'http':{'server_host':'127.0.0.1','server_port':ha_port}}, hass)
+        ha = await bootstrap.async_from_config_dict({'homeassistant':{}, 'http':{'server_host':'127.0.0.1','server_port':ha_port}, 'mobile_app':{}}, hass)
         assert ha is not None
         hass.config.internal_url = f'http://127.0.0.1:{ha_port}'
         assert await async_setup_component(hass, 'kiosk_phone_intercom', {})
@@ -278,11 +362,16 @@ async def main():
             async for msg in ws:
                 if msg.type in (WSMsgType.TEXT, WSMsgType.BINARY): await mock_frames.put(msg.data)
             return ws
+        pushes = asyncio.Queue()
+        async def on_push(request):
+            pushes.put_nowait(await request.json())
+            return web.json_response({})
         mock = web.Application()
         mock.router.add_get('/api/intercom/identity',on_identity)
         mock.router.add_post('/api/intercom/call',on_invite)
         mock.router.add_post('/api/intercom/call/{call}',on_signal)
         mock.router.add_get('/api/intercom/audio/{call}',on_audio)
+        mock.router.add_post('/push', on_push)
         runner=web.AppRunner(mock); await runner.setup(); site=web.TCPSite(runner,'127.0.0.1',0); await site.start()
         kiosk_port=site._server.sockets[0].getsockname()[1]
         mock_data['port']=kiosk_port
@@ -697,7 +786,10 @@ async def main():
             assert path not in hass.data[LOVELACE_DATA].dashboards
             assert (await existing.async_load(False))['views'][0]['title'] == 'Existing view'
             assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
-            print('PASS: setup, dashboard preservation and removal, upgrade, multiple phone routing, calls, audio, broadcast transcription and deletion')
+            notification_flow_patch.stop()
+            notification_send_patch.stop()
+            await check_registered_companion_push(hass, f'http://127.0.0.1:{ha_port}', kiosk_port, access, user.id, pushes)
+            print('PASS: setup, dashboard preservation and removal, upgrade, multiple phone routing, calls, audio, broadcast transcription and deletion, and registered Companion push')
         finally:
             if hass.config_entries.async_get_entry(entry.entry_id):
                 await hass.config_entries.async_unload(entry.entry_id)

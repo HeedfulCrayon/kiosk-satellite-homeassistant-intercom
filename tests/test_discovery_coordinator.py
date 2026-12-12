@@ -5,6 +5,8 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from custom_components.kiosk_phone_intercom.auth import fingerprint
 from custom_components.kiosk_phone_intercom.discovery import IdentityCoordinator, KioskDiscovery, Peer
 
@@ -54,6 +56,32 @@ async def test_phones_share_probe_but_check_their_own_keys():
     assert p2.status == 'key'
 
 
+@pytest.mark.parametrize('advertised,expected', [(True, True), (False, False), ('true', False), (1, False)])
+async def test_discovery_exposes_only_boolean_video_capability(advertised, expected):
+    session = Session([200], {**identity(), 'video': advertised})
+    discovery, peer = phone(IdentityCoordinator(), session, 'correct')
+
+    await discovery.probe(peer)
+
+    assert discovery.snapshot() == [
+        {'id': 'kitchen', 'name': 'Kitchen', 'status': 'ready', 'video': expected},
+    ]
+
+
+async def test_missing_video_capability_clears_previous_support(monkeypatch):
+    monkeypatch.setattr('custom_components.kiosk_phone_intercom.discovery.PROBE_INTERVAL', 0)
+    session = Session([200, 200], {**identity(), 'video': True})
+    discovery, peer = phone(IdentityCoordinator(), session, 'correct')
+    await discovery.probe(peer)
+    assert discovery.snapshot()[0]['video'] is True
+
+    session.identity = identity()
+    await discovery.probe(peer)
+
+    assert discovery.snapshot()[0]['video'] is False
+    assert peer.status == 'ready'
+
+
 async def test_rate_limit_retries_and_does_not_mark_kiosk_unreachable(monkeypatch):
     monkeypatch.setattr('custom_components.kiosk_phone_intercom.discovery.PROBE_INTERVAL', 0.001)
     session = Session([429, 200], identity())
@@ -65,16 +93,20 @@ async def test_rate_limit_retries_and_does_not_mark_kiosk_unreachable(monkeypatc
     session = Session([429, 429], identity())
     discovery, peer = phone(IdentityCoordinator(), session, 'correct')
     peer.status, peer.intercom_port = 'ready', 8767
+    peer.video = True
     await discovery.probe(peer)
     assert session.calls == 2 and (peer.status, peer.intercom_port) == ('ready', 8767)
+    assert discovery.snapshot()[0]['video'] is True
 
 
 async def test_other_failed_responses_still_mark_kiosk_unreachable():
     session = Session([503], identity())
     discovery, peer = phone(IdentityCoordinator(), session, 'correct')
     peer.status, peer.intercom_port = 'ready', 8767
+    peer.video = True
     await discovery.probe(peer)
     assert peer.status == 'unreachable' and peer.intercom_port == 0
+    assert discovery.snapshot()[0]['video'] is False
 
 
 async def test_encryption_must_match_each_phone():

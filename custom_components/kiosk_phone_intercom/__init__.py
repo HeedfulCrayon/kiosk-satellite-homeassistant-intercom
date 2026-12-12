@@ -9,7 +9,8 @@ from urllib.parse import urlencode
 
 import probatio
 from homeassistant.components import websocket_api, persistent_notification, frontend, panel_custom
-from homeassistant.components.http import StaticPathConfig
+from homeassistant.components.http import HomeAssistantView, StaticPathConfig
+from aiohttp import web
 from homeassistant.components.network import MDNS_TARGET_IP, async_get_source_ip
 from homeassistant.components.zeroconf import async_get_async_instance
 from homeassistant.core import callback
@@ -43,6 +44,7 @@ async def _notification_translations(hass):
 
 
 async def async_setup(hass, config):
+    hass.http.register_view(VideoMediaView(hass))
     await hass.http.async_register_static_paths([
         StaticPathConfig('/kiosk_phone_intercom/card.js', str(Path(__file__).parent / 'frontend' / 'card.js'), False),
         StaticPathConfig('/kiosk_phone_intercom/management.js', str(Path(__file__).parent / 'frontend' / 'management.js'), False),
@@ -50,7 +52,7 @@ async def async_setup(hass, config):
         StaticPathConfig('/kiosk_phone_intercom/frontend-translations', str(Path(__file__).parent / 'frontend' / 'translations'), False),
         StaticPathConfig('/kiosk_phone_intercom/icon.png', str(Path(__file__).parent / 'brand' / 'icon.png'), False),
     ])
-    for handler in (ws_subscribe, ws_action, ws_audio, ws_talk, ws_call, ws_broadcast, ws_announcement,
+    for handler in (ws_subscribe, ws_action, ws_audio, ws_video, ws_talk, ws_call, ws_broadcast, ws_announcement,
                     ws_delete_announcement, ws_management):
         websocket_api.async_register_command(hass, handler)
     data = hass.data.setdefault(DOMAIN, {})
@@ -72,6 +74,30 @@ async def async_setup(hass, config):
             hass, translated.get('management_error', 'The virtual kiosk management page could not be registered. Check Home Assistant logs for a URL conflict.'),
             title=translated.get('management_title', 'Phone Intercom management'), notification_id='kiosk_phone_intercom_management')
     return True
+
+
+async def video_media(hass, request):
+    protocols = [p.strip() for p in request.headers.get('Sec-WebSocket-Protocol', '').split(',')]
+    if len(protocols) != 2 or protocols[0] != 'kiosk-intercom-video' or not protocols[1]:
+        raise web.HTTPForbidden()
+    for active in hass.data.get(DOMAIN, {}).get('entries', {}).values():
+        bridge = active['bridge']
+        claim = bridge.claim_video_ticket(protocols[1])
+        if claim is not None:
+            return await bridge.browser_video(request, *claim)
+    raise web.HTTPForbidden()
+
+
+class VideoMediaView(HomeAssistantView):
+    url = '/api/kiosk_phone_intercom/video'
+    name = 'api:kiosk_phone_intercom:video'
+    requires_auth = False  # One-use capability from the authenticated HA WebSocket.
+
+    def __init__(self, hass):
+        self.hass = hass
+
+    async def get(self, request):
+        return await video_media(self.hass, request)
 
 
 def management_target(hass, entry, local_ip):
@@ -320,8 +346,8 @@ def ws_subscribe(hass, connection, msg):
     message_id = msg['id']
     def send(event):
         c = active['bridge'].call
-        if (event.get('type') == 'state' and event.get('direction') == 'outgoing'
-                and c and c.call_id == event['call_id']):
+        if (event.get('type') == 'state' and c and c.owner is not None
+                and c.call_id == event['call_id']):
             event = {**event, 'owner': c.owner is connection}
         connection.send_event(message_id, event)
 
@@ -332,6 +358,8 @@ def ws_subscribe(hass, connection, msg):
         subscribers.pop(connection, None)
         c = active['bridge'].call
         if c and c.owner is connection:
+            if c.video_data and c.video_data.browser_socket is not None:
+                hass.async_create_task(c.video_data.browser_socket.close())
             hass.async_create_task(active['bridge'].end(owner=connection, expected=c))
 
     connection.subscriptions[message_id] = unsubscribe
@@ -402,7 +430,33 @@ async def ws_talk(hass, connection, msg):
     connection.send_result(msg['id'])
 
 
-@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/call', probatio.Required('kiosk_id'): str, probatio.Optional('entry_id'): str, probatio.Optional('dashboard_path'): str})
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/video', probatio.Required('call_id'): str,
+                                  probatio.Required('stream'): int, probatio.Required('action'): str,
+                                  probatio.Optional('ticket_digest'): str,
+                                  probatio.Optional('n'): int, probatio.Optional('entry_id'): str,
+                                  probatio.Optional('dashboard_path'): str})
+@websocket_api.async_response
+async def ws_video(hass, connection, msg):
+    active = get_active(hass, connection, msg)
+    if not active:
+        return
+    if connection not in active['subscribers']:
+        connection.send_error(msg['id'], 'not_subscribed', 'Open the intercom card first')
+        return
+    try:
+        if msg['action'] not in ('open', 'ack', 'key'):
+            raise ValueError('Invalid video action')
+        subscription = active['subscribers'][connection]
+        result = await active['bridge'].video_command(connection, msg['call_id'], msg['stream'], msg['action'],
+            ticket_digest=msg.get('ticket_digest'), n=msg.get('n'),
+            still_subscribed=lambda: active['subscribers'].get(connection) is subscription)
+    except (ValueError, ConnectionError) as exc:
+        connection.send_error(msg['id'], 'video_error', str(exc))
+        return
+    connection.send_result(msg['id'], result)
+
+
+@websocket_api.websocket_command({'type': 'kiosk_phone_intercom/call', probatio.Required('kiosk_id'): str, probatio.Optional('video', default=False): bool, probatio.Optional('entry_id'): str, probatio.Optional('dashboard_path'): str})
 @websocket_api.async_response
 async def ws_call(hass, connection, msg):
     await _ws_place(hass, connection, msg)
@@ -431,7 +485,10 @@ async def _ws_place(hass, connection, msg, *, broadcast=False):
         if broadcast:
             await active['bridge'].place_broadcast(connection, still_subscribed=still_subscribed)
         else:
-            await active['bridge'].place_call(connection, msg['kiosk_id'], still_subscribed=still_subscribed)
+            if msg.get('video', False):
+                await active['bridge'].place_call(connection, msg['kiosk_id'], still_subscribed=still_subscribed, video=True)
+            else:
+                await active['bridge'].place_call(connection, msg['kiosk_id'], still_subscribed=still_subscribed)
     except (ValueError, ConnectionError) as exc:
         connection.send_error(msg['id'], 'call_error', str(exc))
         return

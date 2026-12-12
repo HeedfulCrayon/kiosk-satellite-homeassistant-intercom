@@ -16,7 +16,7 @@ from scenarios import SCENARIOS
 
 async def record(folder, archive, scenario, revision):
     with TemporaryDirectory(prefix='ha-config-', dir=folder) as config:
-        instance = Instance(Path(config), archive)
+        instance = Instance(Path(config), archive, video=scenario == 'video-calls')
         try:
             await instance.start()
             with screen(folder) as (display, auth), audio_server(folder) as (server, audio):
@@ -24,7 +24,7 @@ async def record(folder, archive, scenario, revision):
                     env = dict(os.environ, DISPLAY=display, XAUTHORITY=str(auth), PULSE_SERVER=server, PULSE_SINK=audio)
                     env.pop('WAYLAND_DISPLAY', None)
                     env.pop('DBUS_SESSION_BUS_ADDRESS', None)
-                    media_args = ['--use-fake-device-for-media-stream'] if scenario == 'phone-announcement' else []
+                    media_args = ['--use-fake-device-for-media-stream'] if scenario in ('phone-announcement', 'video-calls') else []
                     browser = await pw.chromium.launch(
                         headless=False, env=env, ignore_default_args=['--mute-audio'],
                         args=['--ozone-platform=x11', '--kiosk', '--window-position=0,0',
@@ -34,7 +34,8 @@ async def record(folder, archive, scenario, revision):
                     try:
                         context = await browser.new_context(no_viewport=True, color_scheme='light')
                         if media_args:
-                            await context.grant_permissions(['microphone'], origin=HA)
+                            permissions = ['microphone', 'camera'] if scenario == 'video-calls' else ['microphone']
+                            await context.grant_permissions(permissions, origin=HA)
                         tokens = json.dumps(json.dumps(instance.tokens))
                         await context.add_init_script(f'''if (location.origin === {json.dumps(HA)}) {{
                           localStorage.setItem('hassTokens', {tokens});

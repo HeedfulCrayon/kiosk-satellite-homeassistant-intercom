@@ -169,7 +169,7 @@ def capture(folder, display, auth, audio_server_address, audio):
 
 
 class Instance:
-    def __init__(self, config, archive):
+    def __init__(self, config, archive, *, video=False):
         self.config = config
         self.archive = archive
         self.intercom_key = secrets.token_urlsafe(18)
@@ -177,6 +177,8 @@ class Instance:
         self.kiosk_runner = None
         self.announcer = None
         self.hass = None
+        self.video = video
+        self.video_peer = None
 
     async def start(self):
         from homeassistant import bootstrap, loader
@@ -240,10 +242,14 @@ class Instance:
     async def kiosk_start(self):
         from custom_components.kiosk_phone_intercom.auth import fingerprint
         from custom_components.kiosk_phone_intercom.mdns import Announcer, announcement
+        if self.video:
+            from video_peer import VideoPeer
+            self.video_peer = VideoPeer(self.intercom_key, KIOSK_ID, KIOSK_NAME, KIOSK_IP, KIOSK_PORT)
+            await self.video_peer.make_pattern()
 
         async def identity(request):
             return web.json_response({'id': KIOSK_ID, 'name': KIOSK_NAME, 'enabled': True,
-                                      'key': fingerprint(self.intercom_key), 'dnd': False,
+                                      'key': fingerprint(self.intercom_key), 'dnd': False, 'video': self.video,
                                       'endpoint': {'port': KIOSK_PORT, 'tls': False}})
 
         async def push(request):
@@ -253,6 +259,8 @@ class Instance:
         app = web.Application()
         app.router.add_get('/api/intercom/identity', identity)
         app.router.add_post('/push', push)
+        if self.video_peer:
+            self.video_peer.routes(app)
         self.kiosk_runner = web.AppRunner(app)
         await self.kiosk_runner.setup()
         await web.TCPSite(self.kiosk_runner, KIOSK_IP, KIOSK_PORT).start()
@@ -396,7 +404,7 @@ async def setup(page, instance, title):
     dash = HA + entry.data['dashboard_path']
     await page.goto(dash, wait_until='domcontentloaded')
     card = page.locator('kiosk-phone-intercom-card')
-    await expect(card.locator('.kiosk').filter(has_text=KIOSK_NAME).get_by_role('button', name='Call')).to_be_enabled(timeout=20000)
+    await expect(card.locator('.kiosk').filter(has_text=KIOSK_NAME).get_by_role('button', name='Call', exact=True)).to_be_enabled(timeout=20000)
     await caption(page, '2. Open Phone Intercom · the simulated Kitchen Kiosk is ready', 2.0)
     print('Verified setup: demo entry loaded and kiosk discovered', flush=True)
     return entry, dash, card

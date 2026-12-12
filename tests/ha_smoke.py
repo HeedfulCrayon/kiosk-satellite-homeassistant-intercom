@@ -4,6 +4,7 @@ Run from repository root with Home Assistant and aiohttp installed in an isolate
 """
 import asyncio
 import base64
+from hashlib import sha256
 from io import BytesIO
 import logging
 from pathlib import Path
@@ -14,7 +15,7 @@ import tempfile
 from types import SimpleNamespace
 import wave
 
-from aiohttp import ClientSession, web, WSMsgType
+from aiohttp import ClientSession, web, WSMsgType, WSServerHandshakeError
 from homeassistant import bootstrap, loader
 from homeassistant.core import HomeAssistant
 from homeassistant.auth.const import GROUP_ID_ADMIN, GROUP_ID_USER
@@ -107,6 +108,93 @@ async def check_outgoing_broadcast(session, url, access, other_token, entry, moc
         assert (await result(phone, 7))['success']
         assert '"end"' in await asyncio.wait_for(frames.get(), 5)
         assert notifications == before
+
+
+async def check_video_access(session, ha_url, bridge_url, kiosk_port, access, other_token, entry):
+    call_id = 'video-ha-smoke'
+    target = {'entry_id': entry.entry_id}
+    video = {'type': 'kiosk_phone_intercom/video', 'call_id': call_id, **target}
+    frame = b'\x01\x01\x40\x00\xf0' + bytes(4) + b'\x00\x00\x00\x01\x65\x01'
+    secret = secrets.token_bytes(32)
+    digest = sha256(secret).hexdigest()
+
+
+    def token():
+        return issue(KEY, call_id, 'kiosk123', secrets.token_urlsafe(12))
+
+    async def auth(ws, credential):
+        assert (await ws.receive_json())['type'] == 'auth_required'
+        await ws.send_json({'type': 'auth', 'access_token': credential})
+        assert (await ws.receive_json())['type'] == 'auth_ok'
+
+    async def command(ws, ident, msg, **fields):
+        await ws.send_json({'id': ident, **msg, **fields})
+        return await next_matching(ws, lambda data: data.get('type') == 'result' and data.get('id') == ident)
+
+    subscribe = {'type': 'kiosk_phone_intercom/subscribe', **target}
+    action = {'type': 'kiosk_phone_intercom/action', 'call_id': call_id, **target}
+    async with (session.ws_connect(ha_url) as owner, session.ws_connect(ha_url) as spectator,
+                session.ws_connect(ha_url) as denied):
+        await auth(owner, access)
+        await auth(spectator, access)
+        await auth(denied, other_token)
+        denied_result = await command(denied, 1, video, stream=1, action='open', ticket_digest=digest)
+        assert denied_result['error']['code'] == 'unauthorized'
+        unsubscribed = await command(owner, 1, video, stream=1, action='open', ticket_digest=digest)
+        assert unsubscribed['error']['code'] == 'not_subscribed'
+        assert (await command(owner, 2, subscribe))['success']
+        assert (await command(spectator, 1, subscribe))['success']
+
+        async with session.post(bridge_url + '/call', headers={'Authorization': 'Bearer ' + token()}, json={
+            'call': call_id, 'kind': 'call', 'video': {'camera': True},
+            'from': {'id': 'kiosk123', 'name': 'Kitchen', 'port': kiosk_port},
+        }) as reply:
+            data = await reply.json()
+            assert data == {'status': 'ringing', 'video': True}, data
+
+        async with session.ws_connect(bridge_url + '/video/' + call_id, params={'token': token()}) as kiosk:
+            await kiosk.send_bytes(frame)
+            assert await asyncio.wait_for(kiosk.receive_json(), 2) == {'type': 'ack', 'n': 1}
+            result = await next_matching(owner, lambda data: data.get('event', {}).get('video', {}).get('connected'))
+            stream = result['event']['video']['stream']
+            assert result['event']['state'] == 'ringing' and not result['event'].get('owner')
+            assert (await command(owner, 3, video, stream=stream, action='open', ticket_digest=digest))['error']['code'] == 'video_error'
+            assert (await command(owner, 4, action, action='answer'))['success']
+            assert await asyncio.wait_for(kiosk.receive_json(), 2) == {'type': 'key'}
+
+            disallowed = await command(spectator, 2, video, stream=stream, action='key')
+            assert disallowed['error']['code'] == 'video_error'
+            stale = await command(owner, 5, video, stream=stream + 1, action='key')
+            assert stale['error']['code'] == 'video_error'
+            assert (await command(spectator, 3, video, stream=stream, action='open', ticket_digest=digest))['error']['code'] == 'video_error'
+            approval = await command(owner, 6, video, stream=stream, action='open', ticket_digest=digest)
+            assert approval['success'] and approval.get('result') is None
+            media_url = ha_url.replace('/api/websocket', '/api/kiosk_phone_intercom/video')
+            try:
+                await session.ws_connect(media_url, protocols=['kiosk-intercom-video', digest])
+            except WSServerHandshakeError as err:
+                assert err.status == 403
+            else:
+                raise AssertionError('The public digest was accepted instead of the ticket secret')
+            async with session.ws_connect(media_url, protocols=['kiosk-intercom-video', secret.hex()]) as media:
+                assert media.protocol == 'kiosk-intercom-video'
+                assert await media.receive_json() == {'type': 'ready'}
+                assert await asyncio.wait_for(kiosk.receive_json(), 2) == {'type': 'key'}
+                await kiosk.send_bytes(frame)
+                assert await asyncio.wait_for(kiosk.receive_json(), 2) == {'type': 'ack', 'n': 2}
+                assert (await asyncio.wait_for(media.receive(), 2)).data == (1).to_bytes(4, 'big') + frame
+                assert (await command(owner, 7, video, stream=stream, action='ack', n=1))['success']
+                await media.send_json({'type': 'camera', 'on': True})
+                assert await asyncio.wait_for(kiosk.receive_json(), 2) == {'type': 'camera', 'on': True}
+                event = await next_matching(spectator, lambda data: data.get('event', {}).get('type') == 'video'
+                    or data.get('event', {}).get('video', {}).get('local_camera'))
+                assert event['event']['type'] == 'state' and event['event']['owner'] is False
+                await media.send_bytes(frame)
+                msg = await asyncio.wait_for(kiosk.receive(), 2)
+                assert msg.type == WSMsgType.BINARY and msg.data == frame
+                assert (await command(owner, 8, action, action='hangup'))['success']
+                assert (await asyncio.wait_for(kiosk.receive(), 2)).type in (WSMsgType.CLOSE, WSMsgType.CLOSED)
+    print('PASS: video negotiates over real HA and isolates media and controls to the owning connection')
 
 
 async def check_registered_companion_push(hass, ha_url, kiosk_port, access, user_id, pushes):
@@ -412,7 +500,7 @@ async def main():
         mock_frames = asyncio.Queue()
         async def on_identity(request):
             return web.json_response({'id':'kiosk123','name':'Kitchen','enabled':True,'key':fingerprint(KEY),
-                'dnd':False,'endpoint':{'port':mock_data['port'],'tls':False}})
+                'dnd':False,'video':True,'endpoint':{'port':mock_data['port'],'tls':False}})
         async def on_invite(request):
             body = await request.json()
             bearer = request.headers.get('Authorization', '')
@@ -482,6 +570,7 @@ async def main():
                     await denied.send_json({'id':1,'type':'kiosk_phone_intercom/management'})
                     result=await next_matching(denied,lambda x:x.get('id')==1)
                     assert not result['success'] and result['error']['code']=='unauthorized'
+
                     for msg_id, service, service_data in (
                         (2, 'select_option', {'option': 'none'}),
                         (3, 'select_first', {}),
@@ -491,13 +580,19 @@ async def main():
                         result = await next_matching(denied, lambda x:x.get('id') == msg_id)
                         assert not result['success'] and result['error']['message'] == 'Unauthorized', result
                         assert hass.states.get(select_id).state == stt_entity
+                    await denied.send_json({'id':4,'type':'kiosk_phone_intercom/subscribe'})
+                    result=await next_matching(denied,lambda x:x.get('id')==4)
+                    assert not result['success'] and result['error']['code']=='unauthorized'
                 async with session.ws_connect(f'http://127.0.0.1:{ha_port}/api/websocket') as phone:
                     assert (await phone.receive_json())['type']=='auth_required'
                     await phone.send_json({'type':'auth','access_token':access})
                     assert (await phone.receive_json())['type']=='auth_ok'
                     await phone.send_json({'id':1,'type':'kiosk_phone_intercom/subscribe'})
                     assert (await next_matching(phone,lambda x:x.get('id')==1 and x.get('type')=='result'))['success']
-                    await next_matching(phone,lambda x:x.get('event',{}).get('state')=='idle')
+                    idle = await next_matching(phone,lambda x:x.get('event',{}).get('state')=='idle')
+                    assert idle['event']['kiosks'] == [
+                        {'id':'kiosk123', 'name':'Kitchen', 'status':'ready', 'video':True},
+                    ]
                     t=lambda: issue(KEY, 'call1', 'kiosk123', secrets.token_urlsafe(9))
                     res=await session.post(f'http://127.0.0.1:{bridge_port}/api/intercom/call',
                         json={'call':'call1','kind':'call','from':{'id':'kiosk123','name':'Kitchen','port':kiosk_port}},
@@ -576,6 +671,7 @@ async def main():
                     await check_outgoing_broadcast(session, f'http://127.0.0.1:{ha_port}/api/websocket',
                                                    access, other_token, entry, mock_data, mock_frames, notifications)
 
+
                     # Verify the saved broadcast and its later transcript reach the dashboard
                     # over real WebSockets; only the speech recognizer is simulated here.
                     hass.states.async_set(next_entity, 'idle')
@@ -592,6 +688,9 @@ async def main():
 
                     await select_provider(next_entity)
                     await hass.services.async_call('switch', 'turn_off', {'entity_id': dnd_id}, blocking=True)
+                    await check_video_access(session, f'http://127.0.0.1:{ha_port}/api/websocket',
+                                             f'http://127.0.0.1:{bridge_port}/api/intercom',
+                                             kiosk_port, access, other_token, entry)
                     audible = setting_id('switch', 'play_announcements_live')
                     await hass.services.async_call('switch', 'turn_off', {'entity_id': audible}, blocking=True)
                     await next_matching(phone, lambda msg: msg.get('event', {}).get('audible_announcements') is False)

@@ -8,7 +8,7 @@ The integration adds a virtual phone to your Kiosk Satellite intercom and create
 
 ## What you can do
 
-- **Call a kiosk** from the Phone Intercom dashboard and answer calls from a kiosk on your phone.
+- **Call a kiosk** from the Phone Intercom dashboard and answer voice or video calls from a kiosk on your phone.
 - **Get a notification** when a kiosk calls, with options to open the dashboard or decline.
 - **Talk your way:** hold the talk button while speaking, or switch to hands-free conversation.
 - **Add multiple phones.** Each phone has its own name, notifications, and dashboard view.
@@ -25,7 +25,7 @@ The integration adds a virtual phone to your Kiosk Satellite intercom and create
 - An iPhone or Android phone with the Home Assistant Companion app, notifications enabled, and a Home Assistant account.
 - A shared intercom key configured on your kiosks.
 
-**Privacy:** Enable **Encrypt intercom communications** in the integration and **Encrypt communications** on every participating kiosk to protect kiosk signaling and audio with TLS. Like Kiosk Satellite, peers accept self-signed certificates without verifying their identity; the shared intercom key authenticates call requests, but TLS does not protect against an active network attacker impersonating a peer. Discovery is unencrypted. The connection between your phone and Home Assistant uses your Home Assistant connection settings.
+**Privacy:** Enable **Encrypt intercom communications** in the integration and **Encrypt communications** on every participating kiosk to protect kiosk signaling, audio, and video with TLS. Like Kiosk Satellite, peers accept self-signed certificates without verifying their identity; the shared intercom key authenticates call requests, but TLS does not protect against an active network attacker impersonating a peer. Discovery is unencrypted. The connection between your phone and Home Assistant uses your Home Assistant connection settings.
 
 ## Get started
 
@@ -60,6 +60,14 @@ Keep the Companion app open to the intercom view and your phone unlocked while y
 
 From a kiosk's device menu, select the virtual phone to open its overview. You can use the device menu there to return to a discovered kiosk or open the Phone Intercom dashboard.
 
+### Video calls
+
+Choose **Video call** next to a compatible kiosk to request video. The phone doesn't start its camera until the kiosk answers; allow camera access if you want the kiosk to see you. When you **Answer** a video call from a kiosk, its picture appears after you answer; your own camera stays off until you choose **Turn camera on**. You can turn your camera off at any time without hanging up or stopping the other picture.
+
+Enable **Video calls** on the kiosk. It can show your video with its own camera disabled, but it needs **Enable camera** to send a picture. On the phone, use a secure Home Assistant dashboard origin (normally HTTPS) and a browser or Companion WebView that supports H.264 WebCodecs. Use **Call** if video isn’t offered. Camera permission or video connection failures don’t end the voice call. Video stays in the foreground call; the integration doesn’t record it or attach it to notifications. Announcements remain audio-only.
+
+Video has been verified with a simulated kiosk and Chromium, not on physical iOS or Android Companion apps yet.
+
 ### Do not disturb
 
 Open the phone's device in **Settings → Devices & services** and turn on **Do not disturb** to block new incoming calls and their notifications. You can still call a kiosk, and a call that is already ringing or connected continues. Each phone remembers its setting when Home Assistant restarts. To schedule quiet hours, use the switch in a Home Assistant automation. An announcement that is already playing continues, the same way a connected call does.
@@ -88,7 +96,7 @@ On Android, open the phone's intercom device in **Settings → Devices & service
 
 Android controls notification sounds in the phone's Companion app notification-channel settings, where you can select a sound for the chosen channel. On Android 8 and later, a channel's initial vibration pattern is retained by Android; change it in the phone's channel settings or choose a new channel if needed. Android 14 and later may allow persistent notifications to be dismissed manually. Delivery and clearing depend on the Companion app and the device. See the [Companion notification documentation](https://companion.home-assistant.io/docs/notifications/notifications-basic/) and [sound settings](https://companion.home-assistant.io/docs/notifications/notification-sounds/).
 
-The intercom carries audio only. It is not a background calling service, and notifications may not always arrive. Home Assistant's view visibility hides other users' tabs; it does not prevent someone from opening a view directly. Calls remain limited to the Home Assistant user assigned to that phone.
+The intercom is not a background calling service, and notifications may not always arrive. Home Assistant's view visibility hides other users' tabs; it does not prevent someone from opening a view directly. Calls remain limited to the Home Assistant user assigned to that phone.
 
 ## If something isn't working
 

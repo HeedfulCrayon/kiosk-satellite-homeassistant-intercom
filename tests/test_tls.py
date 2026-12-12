@@ -74,6 +74,26 @@ async def test_phone_on_do_not_disturb_can_still_call_another_phone(endpoints):
     await quiet.end()
 
 
+async def test_encrypted_broadcast_uses_the_secure_intercom_listener(endpoints):
+    (sender, listener), (_, received) = endpoints
+    owner = object()
+    await sender.place_broadcast(owner)
+    assert sender.snapshot()['recipients'] == 1
+    assert listener.snapshot()['state'] == 'listening'
+    pcm = b'\x34\x12'
+    await sender.set_talk(owner, True)
+    await sender.send_pcm(owner, base64.b64encode(pcm).decode())
+    async with asyncio.timeout(2):
+        while not any(event.get('type') == 'audio' for event, _ in received):
+            await asyncio.sleep(.01)
+    await sender.end(owner=owner)
+    async with asyncio.timeout(2):
+        while listener.call is not None:
+            await asyncio.sleep(.01)
+    assert listener.saved_announcements[0].pcm == pcm
+    assert not sender.saved_announcements
+
+
 async def test_encrypted_listener_rejects_plaintext_and_mismatch(endpoints):
     (bridge, _), _events = endpoints
     async with ClientSession() as client:

@@ -31,12 +31,14 @@ python tools/demo/record.py --checkout ../pr-worktree       # a separate PR work
 python tools/demo/record.py --checkout ../pr-worktree --scenario announcements
 python tools/demo/record.py --checkout ../pr-worktree --scenario announcement-controls
 python tools/demo/record.py --checkout ../pr-worktree --scenario announcement-deletion
+python tools/demo/record.py --checkout ../pr-worktree --scenario phone-announcement
 ```
 
 - **`setup`** adds the integration in the browser, sets up a demo phone, and checks that the dashboard discovers the simulated kiosk.
 - **`announcements`** adds live playback, dismiss, and saved replay with synthesized speech, and checks that both playback intervals are audible in the MP4. Use a revision that implements those features. It doesn't enable Whisper or test real phones.
 - **`announcement-controls`** also checks that starting playback replaces only the selected Play triangle with a Stop square, and clicking Stop returns it to Play.
 - **`announcement-deletion`** also checks that cancelling keeps both recordings and confirming removes only the selected recording, including after a dashboard reload.
+- **`phone-announcement`** starts an announcement from the actual dashboard and checks that two simulated receivers get non-silent PCM from Chromium’s simulated microphone while the button is held, then disconnect when the announcement ends. It does not use a physical phone or kiosk.
 
 The recorder packages only the tracked integration files at the selected `HEAD`, rejects tracked integration edits, and prints the exact commit and verified MP4 path. The video and diagnostic logs go in a unique directory inside `.demo-runs/` by default; override with `--output-dir` if needed. On exit the recorder stops Home Assistant, Chromium, Xvfb, and its private audio server, and removes the temporary Home Assistant config. For failures, check the console, `xvfb.log`, `pulseaudio.log`, `ffmpeg.log`, and `screen.png` if present. If Xvfb is installed outside the normal system paths, `DEMO_XVFB_FONT_PATH` can point it at the X11 font directory.
 

@@ -44,6 +44,71 @@ async def next_matching(ws, predicate):
     raise AssertionError('expected websocket message not seen')
 
 
+async def check_outgoing_broadcast(session, url, access, other_token, entry, mock_data, frames, notifications):
+    async def auth(ws, token):
+        assert (await ws.receive_json())['type'] == 'auth_required'
+        await ws.send_json({'type': 'auth', 'access_token': token})
+        assert (await ws.receive_json())['type'] == 'auth_ok'
+
+    async def result(ws, msg_id):
+        return await next_matching(ws, lambda msg: msg.get('type') == 'result' and msg.get('id') == msg_id)
+
+    async def active(ws):
+        msg = await next_matching(ws, lambda msg: msg.get('event', {}).get('state') == 'in_call')
+        return msg['event']
+
+    target = {'entry_id': entry.entry_id}
+    broadcast = {'type': 'kiosk_phone_intercom/broadcast'}
+    before = notifications.copy()
+    async with session.ws_connect(url) as denied:
+        await auth(denied, other_token)
+        await denied.send_json({'id': 1, **broadcast, **target})
+        rejected = await result(denied, 1)
+        assert rejected.get('error', {}).get('code') == 'unauthorized', rejected
+
+    async with session.ws_connect(url) as phone, session.ws_connect(url) as spectator:
+        await auth(phone, access)
+        await auth(spectator, access)
+        await phone.send_json({'id': 1, **broadcast, **target})
+        rejected = await result(phone, 1)
+        assert rejected.get('error', {}).get('code') == 'not_subscribed', rejected
+        for ws in (phone, spectator):
+            await ws.send_json({'id': 2, 'type': 'kiosk_phone_intercom/subscribe', **target})
+            assert (await result(ws, 2))['success']
+        await phone.send_json({'id': 3, **broadcast, 'dashboard_path': entry.data['dashboard_path']})
+        event = await active(phone)
+        peer_event = await active(spectator)
+        assert event['kind'] == 'broadcast' and event['direction'] == 'outgoing' and event['recipients'] == 1
+        assert event['owner'] is True and peer_event['owner'] is False
+        assert (await result(phone, 3))['success']
+        call_id = event['call_id']
+        assert mock_data['invite']['kind'] == 'broadcast' and mock_data['invite']['call'] == call_id
+        assert '"on": false' in await asyncio.wait_for(frames.get(), 5)
+        hangup = {'type': 'kiosk_phone_intercom/action', 'action': 'hangup', 'call_id': call_id, **target}
+        await spectator.send_json({'id': 3, **hangup})
+        rejected = await result(spectator, 3)
+        assert rejected.get('error', {}).get('code') == 'invalid_action', rejected
+
+        talk = {'type': 'kiosk_phone_intercom/talk', 'on': True, 'segment': 7, **target}
+        await phone.send_json({'id': 4, **talk, 'call_id': 'stale'})
+        rejected = await result(phone, 4)
+        assert rejected.get('error', {}).get('code') == 'talk_error', rejected
+        await phone.send_json({'id': 5, **talk, 'call_id': call_id})
+        assert (await result(phone, 5))['success']
+        assert '"on": true' in await asyncio.wait_for(frames.get(), 5)
+        pcm = b'\x34\x12' * 1280
+        await phone.send_json({'id': 6, 'type': 'kiosk_phone_intercom/audio', 'call_id': call_id,
+                               'segment': 7, 'pcm': base64.b64encode(pcm).decode(), **target})
+        assert (await result(phone, 6))['success']
+        assert await asyncio.wait_for(frames.get(), 5) == pcm
+        await phone.send_json({'id': 7, **hangup})
+        msg = await next_matching(phone, lambda msg: msg.get('event', {}).get('state') == 'idle')
+        assert not msg['event']['announcements']
+        assert (await result(phone, 7))['success']
+        assert '"end"' in await asyncio.wait_for(frames.get(), 5)
+        assert notifications == before
+
+
 async def check_registered_companion_push(hass, ha_url, kiosk_port, access, user_id, pushes):
     """Use real Mobile App registrations and notify services, with a local relay."""
     from homeassistant.helpers import entity_registry as er
@@ -354,7 +419,7 @@ async def main():
             if not bearer.startswith('Bearer ') or not verifier.verify(bearer[7:], body['call'], bridge.virtual_id):
                 raise web.HTTPForbidden()
             mock_data['invite'] = body
-            return web.json_response({'status':'auto','video':False})
+            return web.json_response({'status':'listening' if body['kind'] == 'broadcast' else 'auto','video':False})
         async def on_audio(request):
             if not verifier.verify(request.query.get('token',''), request.match_info['call'], bridge.virtual_id):
                 raise web.HTTPForbidden()
@@ -508,6 +573,8 @@ async def main():
                         pending.remove(msg['id'])
                     await phone.send_json({'id':11,'type':'kiosk_phone_intercom/action','action':'hangup','call_id':call_id})
                     assert (await next_matching(phone,lambda x:x.get('id')==11 and x.get('type')=='result'))['success']
+                    await check_outgoing_broadcast(session, f'http://127.0.0.1:{ha_port}/api/websocket',
+                                                   access, other_token, entry, mock_data, mock_frames, notifications)
 
                     # Verify the saved broadcast and its later transcript reach the dashboard
                     # over real WebSockets; only the speech recognizer is simulated here.
@@ -789,7 +856,7 @@ async def main():
             notification_flow_patch.stop()
             notification_send_patch.stop()
             await check_registered_companion_push(hass, f'http://127.0.0.1:{ha_port}', kiosk_port, access, user.id, pushes)
-            print('PASS: setup, dashboard preservation and removal, upgrade, multiple phone routing, calls, audio, broadcast transcription and deletion, and registered Companion push')
+            print('PASS: setup, dashboard preservation and removal, upgrade, multiple phone routing, calls, audio, outgoing broadcasts, broadcast transcription and deletion, and registered Companion push')
         finally:
             if hass.config_entries.async_get_entry(entry.entry_id):
                 await hass.config_entries.async_unload(entry.entry_id)

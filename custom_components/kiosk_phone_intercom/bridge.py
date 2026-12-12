@@ -17,6 +17,10 @@ MAX_PCM = 8192
 MAX_KIOSK_JSON = 16384
 MAX_ANNOUNCEMENT_PCM = 16000 * 2 * 120
 MAX_SAVED_ANNOUNCEMENTS = 5
+BROADCAST_DURATION = 600
+BROADCAST_QUEUE_SIZE = 12
+BROADCAST_IO_TIMEOUT = 2
+BROADCAST_DRAIN_TIMEOUT = 2
 LAN_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in
                      ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '169.254.0.0/16'))
 
@@ -50,6 +54,17 @@ class AudioBudget:
 
 
 @dataclass
+class Broadcast:
+    started: asyncio.Future[str | None]
+    pending: int
+    eligible: bool = False
+    recipients: dict[str, tuple[asyncio.Queue, asyncio.Task]] = field(default_factory=dict)
+    invited_workers: set[asyncio.Task] = field(default_factory=set)
+    notify_peer: bool = True
+    closing: asyncio.Task | None = None
+
+
+@dataclass
 class Call:
     call_id: str
     caller_id: str
@@ -69,11 +84,11 @@ class Call:
     send_waiters: int = 0
     outgoing: bool = False
     invite_status: str | None = None
-    # `call` is a two-way conversation. `broadcast` is Announce to all:
-    # the kiosk sends audio and this phone only listens.
+    # A broadcast sends audio in one direction only.
     kind: str = 'call'
     audible: bool = True
     recorded: bytearray = field(default_factory=bytearray)
+    broadcast: Broadcast | None = None  # Outgoing fan-out only.
 
 
 @dataclass
@@ -118,6 +133,7 @@ class Bridge:
         self.lock = asyncio.Lock()
         self.discovery = None
         self.last_reason = ''
+        self.broadcast_tasks = set()
 
     def snapshot(self):
         c = self.call
@@ -126,7 +142,9 @@ class Bridge:
                  "audible_announcements": bool(self.play_announcements_live())}
         if c:
             state["kind"] = c.kind
-            if c.kind == "broadcast":
+            if c.broadcast is not None:
+                state.update(direction='outgoing', talk=c.talking, recipients=len(c.broadcast.recipients))
+            elif c.kind == "broadcast":
                 state["caller_id"] = c.caller_id
                 state["live"] = c.audible
         if c and c.state == "calling" and c.invite_status:
@@ -177,6 +195,8 @@ class Bridge:
 
     async def stop(self):
         await self.end(notify_peer=True)
+        if self.broadcast_tasks:
+            await asyncio.gather(*self.broadcast_tasks, return_exceptions=True)
         if self.runner:
             await self.runner.cleanup()
         if self.session:
@@ -275,7 +295,9 @@ class Bridge:
         try:
             await asyncio.sleep(seconds)
             if self.call is c:
-                if c.state == 'calling':
+                if c.broadcast is not None:
+                    self.last_reason = 'Announcement ended'
+                elif c.state == 'calling':
                     self.last_reason = 'No answer'
                 elif c.state == 'connecting':
                     self.last_reason = 'Unable to connect audio'
@@ -318,15 +340,24 @@ class Bridge:
             await self.end(notify_peer=False, expected=c)
         return web.json_response({'ok': True})
 
-    async def _send_signal(self, c, action):
+    async def _send_signal(self, c, action, *, endpoint=None):
         token = issue(self.key, c.call_id, self.virtual_id, secrets.token_urlsafe(12))
-        url = f'{"https" if self.tls else "http"}://{c.address}:{c.port}/api/intercom/call/{c.call_id}'
+        address, port = endpoint or (c.address, c.port)
+        url = f'{"https" if self.tls else "http"}://{address}:{port}/api/intercom/call/{c.call_id}'
         try:
             async with self.session.post(url, json={'action': action}, headers={'Authorization': 'Bearer ' + token}, allow_redirects=False, ssl=False if self.tls else True) as response:
                 return response.status == 200
         except Exception as err:
             _LOGGER.warning('Kiosk signal failed: %s', type(err).__name__)
             return False
+
+    def _invite_payload(self, c):
+        payload = {'call': c.call_id, 'kind': c.kind,
+                   'from': {'id': self.virtual_id, 'name': self.display_name,
+                            'address': self.local_ip, 'port': self.intercom_port, 'version': 'bridge-0.5', 'tls': self.tls}}
+        if c.kind == 'broadcast':
+            payload['video'] = {'camera': False}
+        return payload
 
     async def place_call(self, owner, kiosk_id, *, still_subscribed=None):
         if not self.discovery:
@@ -351,13 +382,10 @@ class Bridge:
             self.call = c
             c.timer = asyncio.create_task(self._expire(c, 40, 'cancel'))
             self._publish_state()
-        payload = {'call': c.call_id, 'kind': 'call',
-                   'from': {'id': self.virtual_id, 'name': self.display_name,
-                            'address': self.local_ip, 'port': self.intercom_port, 'version': 'bridge-0.5', 'tls': self.tls}}
         signed = issue(self.key, c.call_id, self.virtual_id, secrets.token_urlsafe(12))
         try:
             async with self.session.post(f'{"https" if self.tls else "http"}://{c.address}:{c.port}/api/intercom/call',
-                json=payload, headers={'Authorization': 'Bearer ' + signed}, allow_redirects=False, ssl=False if self.tls else True) as response:
+                json=self._invite_payload(c), headers={'Authorization': 'Bearer ' + signed}, allow_redirects=False, ssl=False if self.tls else True) as response:
                 if response.status != 200:
                     raise ValueError('Kiosk refused the call')
                 data = await read_kiosk_json(response)
@@ -377,12 +405,187 @@ class Bridge:
             c.invite_status = status
             self._publish_state()
 
-    async def _connect_outgoing(self, c):
-        token = issue(self.key, c.call_id, self.virtual_id, secrets.token_urlsafe(12))
+    async def place_broadcast(self, owner, *, still_subscribed=None):
+        """Start on the first listener; do not wait for every device to respond."""
+        async with self.lock:
+            if still_subscribed is not None and not still_subscribed():
+                raise ValueError('The intercom card was closed before the call started')
+            if self.call:
+                raise ValueError('Another call is already active')
+            discovery = self.discovery
+            peers = ([peer for peer in discovery.peers.values() if peer.kiosk_id != self.virtual_id]
+                     if discovery and not discovery.closed else [])
+            if not peers:
+                raise ValueError('No devices are ready to receive announcements')
+            self.last_reason = ''
+            b = Broadcast(asyncio.get_running_loop().create_future(), len(peers))
+            c = Call(secrets.token_urlsafe(18), self.virtual_id, '', 0, '', '', state='calling',
+                     owner=owner, outgoing=True, kind='broadcast', broadcast=b)
+            c.outgoing_budget = AudioBudget()
+            self.call = c
+            c.timer = asyncio.create_task(self._expire(c, BROADCAST_DURATION, 'hangup'))
+            self._publish_state()
+            for peer in peers:
+                task = asyncio.create_task(self._broadcast_to(c, discovery, peer, still_subscribed))
+                self.broadcast_tasks.add(task)
+                task.add_done_callback(self.broadcast_tasks.discard)
         try:
-            ws = await asyncio.wait_for(self.session.ws_connect(
-                f'{"wss" if self.tls else "ws"}://{c.address}:{c.port}/api/intercom/audio/{c.call_id}',
-                params={'token': token}, max_msg_size=MAX_PCM, heartbeat=20, ssl=False if self.tls else True), 5)
+            error = await asyncio.shield(b.started)
+        except asyncio.CancelledError:
+            await self.end(expected=c)
+            raise
+        if error:
+            raise ValueError(error)
+
+    async def _broadcast_to(self, c, discovery, peer, still_subscribed):
+        b = c.broadcast
+        endpoint = ws = None
+        pending = True
+        invited = False
+        stream_tasks = ()
+        notify = True
+
+        def active():
+            return self.call is c and c.state != 'ending' and (still_subscribed is None or still_subscribed())
+
+        try:
+            await asyncio.wait_for(discovery.probe(peer), 8)
+            session = self.session
+            if (not active() or not session or discovery.closed
+                    or discovery.peers.get(peer.kiosk_id) is not peer or peer.status != 'ready'):
+                return
+            b.eligible = True
+            endpoint = peer.address, peer.intercom_port
+            host = f'{peer.address}:{peer.intercom_port}'
+            signed = issue(self.key, c.call_id, self.virtual_id, secrets.token_urlsafe(12))
+            # An unanswered HTTP response may still have admitted this call.
+            # If so, send a hangup after the invite returns or times out.
+            invited = True
+            worker = asyncio.current_task()
+            assert worker is not None  # _broadcast_to is spawned as a task.
+            b.invited_workers.add(worker)
+            worker.add_done_callback(b.invited_workers.discard)
+            async with session.post(f'{"https" if self.tls else "http"}://{host}/api/intercom/call',
+                    json=self._invite_payload(c), headers={'Authorization': 'Bearer ' + signed}, allow_redirects=False,
+                    ssl=False if self.tls else True) as response:
+                if response.status != 200:
+                    invited = False
+                    return
+                data = await read_kiosk_json(response)
+                if not isinstance(data, dict) or not isinstance(data.get('status'), str):
+                    raise ValueError('Invalid kiosk response')
+                if data['status'] != 'listening':
+                    invited = False
+                    return
+            if not active():
+                return
+            if c.state == 'calling':
+                c.state = 'connecting'
+                self._publish_state()
+            ws = await self._open_outgoing_audio(c.call_id, host)
+            if not active():
+                return
+            # Keep a slot for the end marker even when the media queue is full.
+            queue = asyncio.Queue(maxsize=BROADCAST_QUEUE_SIZE + 1)
+            queue.put_nowait(c.talking)
+            b.recipients[peer.kiosk_id] = queue, asyncio.current_task()
+            b.pending -= 1
+            pending = False
+            c.state = 'in_call'
+            self._publish_state()
+            if not b.started.done():
+                b.started.set_result(None)
+            reader = asyncio.create_task(self._read_broadcast_peer(ws))
+            writer = asyncio.create_task(self._write_broadcast_peer(c, ws, queue))
+            stream_tasks = (reader, writer)
+            done, _ = await asyncio.wait(stream_tasks, return_when=asyncio.FIRST_COMPLETED)
+            notify = reader not in done and not (writer in done and writer.result())
+            for task in done:
+                task.result()
+        except (ClientError, OSError, ValueError, TypeError, RuntimeError, asyncio.TimeoutError):
+            _LOGGER.debug('Announcement peer %s did not connect or disconnected', peer.kiosk_id, exc_info=True)
+        finally:
+            if pending:
+                b.pending -= 1
+            else:
+                b.recipients.pop(peer.kiosk_id, None)
+            if self.call is c and c.state != 'ending':
+                if not b.recipients and not b.pending:
+                    if b.started.done():
+                        self.last_reason = 'Announcement ended'
+                    else:
+                        self.last_reason = ('No devices accepted the announcement' if b.eligible
+                                            else 'No devices are ready to receive announcements')
+                        b.started.set_result(self.last_reason)
+                    await self.end(expected=c)
+                elif not pending:
+                    if not b.recipients:
+                        c.state = 'connecting'
+                        c.talking = False
+                    self._publish_state()
+            for task in stream_tasks:
+                task.cancel()
+            if stream_tasks:
+                await asyncio.gather(*stream_tasks, return_exceptions=True)
+            sent_end = False
+            if ws is not None:
+                if notify and (b.notify_peer or pending):
+                    try:
+                        await asyncio.wait_for(ws.send_json({'type': 'end'}), BROADCAST_IO_TIMEOUT)
+                        sent_end = True
+                    except (ClientError, OSError, RuntimeError, asyncio.TimeoutError):
+                        pass
+                try:
+                    await asyncio.wait_for(ws.close(), BROADCAST_IO_TIMEOUT)
+                except (ClientError, OSError, RuntimeError, asyncio.TimeoutError):
+                    pass
+            if invited and notify and not sent_end and (b.notify_peer or pending):
+                await self._send_signal(c, 'hangup', endpoint=endpoint)
+
+    @staticmethod
+    async def _read_broadcast_peer(ws):
+        # Recipients do not send audio to the phone. Read only to service the
+        # WebSocket and detect the peer leaving, without ending other streams.
+        async for msg in ws:
+            if msg.type == WSMsgType.ERROR or (msg.type == WSMsgType.TEXT and '"end"' in msg.data):
+                return
+
+    async def _write_broadcast_peer(self, c, ws, queue):
+        while self.call is c:
+            frame = await queue.get()
+            if frame is None:
+                await asyncio.wait_for(ws.send_json({'type': 'end'}), BROADCAST_IO_TIMEOUT)
+                return True
+            if isinstance(frame, bool):
+                await asyncio.wait_for(ws.send_json({'type': 'talk', 'on': frame}), BROADCAST_IO_TIMEOUT)
+            else:
+                # Authorized at enqueue time. Preserve PCM already accepted
+                # during the hold, ahead of the queued talk-off frame.
+                await asyncio.wait_for(ws.send_bytes(frame), BROADCAST_IO_TIMEOUT)
+
+    @staticmethod
+    def _queue_broadcast(c, frame):
+        for queue, task in c.broadcast.recipients.values():
+            if queue.qsize() < BROADCAST_QUEUE_SIZE:
+                queue.put_nowait(frame)
+            else:
+                # Never queue unbounded audio or let a slow socket hold up its peers.
+                if not task.cancelling():
+                    task.cancel()
+
+    async def _open_outgoing_audio(self, call_id, host):
+        if self.session is None:
+            raise ConnectionError('Intercom listener is not running')
+        token = issue(self.key, call_id, self.virtual_id, secrets.token_urlsafe(12))
+        # The session rejects redirects. Kiosk peers use self-signed TLS on
+        # the discovered LAN endpoint, under the same trust model as calls.
+        return await asyncio.wait_for(self.session.ws_connect(
+            f'{"wss" if self.tls else "ws"}://{host}/api/intercom/audio/{call_id}',
+            params={'token': token}, max_msg_size=MAX_PCM, heartbeat=20, ssl=False if self.tls else True), 5)
+
+    async def _connect_outgoing(self, c):
+        try:
+            ws = await self._open_outgoing_audio(c.call_id, f'{c.address}:{c.port}')
             if self.call is not c or c.state != 'connecting':
                 await ws.close()
                 return
@@ -419,10 +622,40 @@ class Bridge:
                 return
             if owner is not None and c.owner is not None and c.owner is not owner:
                 raise ValueError('Call belongs to another connection')
-            self.call = None
             if c.timer and c.timer is not asyncio.current_task():
                 c.timer.cancel()
-            self._publish_state()
+            b = c.broadcast
+            closing = b.closing if b is not None else None
+            # Cancel during initial dialing still returns immediately. Once a
+            # listener has connected, also wait for outstanding invites: a peer
+            # may already be listening even if its HTTP reply hasn't arrived.
+            workers = set()
+            if closing is None and b is not None and notify_peer and b.started.done() and b.started.result() is None:
+                workers = b.invited_workers - {asyncio.current_task()}
+            if closing is None and workers:
+                c.state = 'ending'
+                c.talking = False
+                recipients = tuple(b.recipients.values())
+                for queue, _ in recipients:
+                    queue.put_nowait(None)
+                streaming = {task for _, task in recipients} & workers
+                closing = b.closing = asyncio.create_task(self._finish_broadcast(c, workers, streaming))
+                self._publish_state()
+            elif closing is None:
+                self.call = None
+                self._publish_state()
+        if closing is not None:
+            # An interrupted card request must not cancel the shared cleanup.
+            await asyncio.shield(closing)
+            return
+        if c.broadcast is not None:
+            c.broadcast.notify_peer = notify_peer
+            if not c.broadcast.started.done():
+                c.broadcast.started.set_result('Announcement ended')
+            for _, task in c.broadcast.recipients.values():
+                if not task.cancelling():
+                    task.cancel()
+            return
         if self.call_ended and not c.outgoing:
             asyncio.create_task(self._clear_notification_safely(c))
         if c.kind == 'broadcast':
@@ -446,6 +679,21 @@ class Bridge:
                                                    'decline' if c.state == 'ringing' else 'hangup'))
         if c.socket:
             await c.socket.close()
+
+    async def _finish_broadcast(self, c, workers, streaming):
+        if streaming:
+            _, pending = await asyncio.wait(streaming, timeout=BROADCAST_DRAIN_TIMEOUT)
+            # A worker removes itself from recipients before it closes the socket.
+            # Do not interrupt that cleanup if the audio deadline expires then.
+            for _, task in c.broadcast.recipients.values():
+                if task in pending and not task.cancelling():
+                    task.cancel()
+        # Invites, socket handshakes, and each worker's cleanup have their own timeouts.
+        await asyncio.gather(*workers, return_exceptions=True)
+        async with self.lock:
+            if self.call is c:
+                self.call = None
+                self._publish_state()
 
     async def audio(self, request):
         if self.tls and not request.secure:
@@ -554,7 +802,7 @@ class Bridge:
     async def reply(self, owner, call_id=None, *, still_subscribed=None):
         """Leave an announcement and call the kiosk that sent it."""
         c = self.call
-        if c is None or c.kind != 'broadcast' or (call_id is not None and c.call_id != call_id):
+        if c is None or c.kind != 'broadcast' or c.outgoing or (call_id is not None and c.call_id != call_id):
             raise ValueError('No announcement to reply to')
         kiosk_id = c.caller_id
         await self.end(notify_peer=True, expected=c)
@@ -562,9 +810,9 @@ class Bridge:
             raise ValueError('No announcement to reply to')
         await self.place_call(owner, kiosk_id, still_subscribed=still_subscribed)
 
-    async def send_pcm(self, owner, data, segment=0):
-        c = self.call
-        if not c or c.owner is not owner or c.state != 'in_call' or not c.socket:
+    async def send_pcm(self, owner, data, segment=0, *, call_id=None):
+        c = self._call_for_action(call_id)
+        if not c or c.owner is not owner or c.state != 'in_call' or not (c.socket or c.broadcast):
             raise ValueError('No active call for this connection')
         if not isinstance(data, str) or len(data) > 11000:
             raise ValueError('Invalid audio')
@@ -574,6 +822,12 @@ class Bridge:
             raise ValueError('Invalid audio') from None
         if not 0 < len(pcm) <= MAX_PCM or len(pcm) % 2:
             raise ValueError('Invalid audio')
+        if c.broadcast is not None:
+            if c.talking and c.talk_segment == segment:
+                if not c.outgoing_budget.allow(len(pcm)):
+                    raise ValueError('Audio rate limit exceeded')
+                self._queue_broadcast(c, pcm)
+            return
         # Bound server-side work even if a custom client ignores the card's
         # own in-flight limit. Recheck PTT after waiting for the FIFO lock.
         if c.send_waiters >= 12:
@@ -590,12 +844,16 @@ class Bridge:
         finally:
             c.send_waiters -= 1
 
-    async def set_talk(self, owner, on, segment=0):
-        c = self.call
-        if not c or c.owner is not owner or c.state != 'in_call' or not c.socket:
+    async def set_talk(self, owner, on, segment=0, *, call_id=None):
+        c = self._call_for_action(call_id)
+        if not c or c.owner is not owner or c.state != 'in_call' or not (c.socket or c.broadcast):
             raise ValueError('No active call for this connection')
         c.talking = on
         c.talk_segment = segment
+        if c.broadcast is not None:
+            self._queue_broadcast(c, on)
+            self._publish_state()
+            return
         async with c.send_lock:
             if self.call is c and c.state == 'in_call' and c.talking == on and c.talk_segment == segment:
                 await c.socket.send_json({'type': 'talk', 'on': on})

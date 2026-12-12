@@ -66,6 +66,8 @@ Open the phone's device in **Settings → Devices & services** and turn on **Do 
 
 ### Announcements
 
+On the **Phone intercom** card, tap **Announce to all** to start a live, one-way announcement to available intercom devices. Once connected, press and hold **Hold to talk** to speak, release to mute, and tap **End announcement** when done. Busy, offline, or Do not disturb devices are skipped. Keep the dashboard open and allow microphone access when prompted.
+
 **Announce to all** on a kiosk includes this phone when the phone is idle and not on Do not disturb. By default the phone plays the audio as it arrives and shows who is speaking. **Dismiss** leaves the announcement. **Reply** calls that kiosk back as a normal call. Nothing said on the phone is sent into the announcement.
 
 Use the phone's **Audible announcements** switch to choose how it receives the next broadcast. **On** plays the original audio on the open Phone Intercom dashboard without sending a duplicate push notification. Tap **Enable announcement audio** on the card if your browser blocks automatic playback. **Off** sends one text notification to the Companion app instead of playing live audio. Both modes keep up to five recordings under **Saved announcements** until the phone integration reloads. Use **Play** to replay a recording, or **Delete** and **Delete permanently** to remove it and its transcript without affecting other recordings. Audible announcements are not background playback when the dashboard is closed.

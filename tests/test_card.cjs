@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const { JSDOM } = require('jsdom');
 
 (async () => {
-  const dom = new JSDOM('<!doctype html><html><body></body></html>', {url:'https://ha.example/',runScripts:'outside-only'});
+  const dom = new JSDOM('<!doctype html><html><body></body></html>', {url:'https://ha.example/',runScripts:'outside-only',pretendToBeVisual:true});
   const w = dom.window;
   Object.defineProperty(w, 'isSecureContext', {value:true, configurable:true});
   let stopped = false, captured, delivered, stoppedContext = false, playbacks = 0, autoplayBlocked = false;
@@ -25,7 +25,10 @@ const { JSDOM } = require('jsdom');
   w.eval(fs.readFileSync('custom_components/kiosk_phone_intercom/frontend/card.js','latin1'));
   let onEvent, subscription; const messages=[];
   const hass = {
-    connection:{subscribeMessage: async (cb, msg) => {subscription=msg; onEvent=cb; return ()=>{};}},
+    connection:Object.assign(new w.EventTarget(), {
+      connected:true,
+      subscribeMessage: async (cb, msg) => {subscription=msg; onEvent=cb; return ()=>{};},
+    }),
     callWS: async msg => {messages.push(msg);}
   };
   const card=w.document.createElement('kiosk-phone-intercom-card');
@@ -138,6 +141,208 @@ const { JSDOM } = require('jsdom');
   assert.equal(messages.at(-1).call_id, 'outgoing');
   onEvent({type:'state',state:'idle',caller:'',reason:'Call declined'});
   assert.match(card.shadowRoot.textContent,/Call declined/);
+
+  const announceButton = () => [...card.shadowRoot.querySelectorAll('.buttons button')].find(b => b.textContent === 'Announce to all');
+  assert.ok(announceButton()?.disabled, 'Announce to all is visible but disabled without ready devices');
+  const announcementRoster = {type:'state', state:'idle', kiosks:[{id:'kitchen',name:'Kitchen',status:'ready'}]};
+  const normalCallWS = hass.callWS;
+  const outgoingAnnouncement = {type:'state', kind:'broadcast', direction:'outgoing', call_id:'live-out', owner:true, recipients:1};
+  const connectedAnnouncement = {...outgoingAnnouncement, state:'in_call'};
+  onEvent({...outgoingAnnouncement, state:'in_call', owner:false});
+  assert.equal(card.shadowRoot.querySelectorAll('.buttons button').length, 0, 'an observer cannot control another card’s announcement');
+  onEvent(announcementRoster);
+  let releaseBroadcast;
+  hass.callWS = async msg => {
+    messages.push(msg);
+    if (msg.type === 'kiosk_phone_intercom/broadcast') {
+      onEvent({...outgoingAnnouncement, state:'calling'});
+      await new Promise(resolve => { releaseBroadcast = resolve; });
+    }
+    if (msg.action === 'hangup') onEvent(announcementRoster);
+  };
+  let announcementMicAsks = 0, announcementTracksStopped = 0;
+  w.navigator.mediaDevices.getUserMedia = async () => {
+    announcementMicAsks++;
+    return {getTracks: () => [{stop: () => { announcementTracksStopped++; }}]};
+  };
+  const starting = announceButton().onclick();
+  assert.equal(announcementMicAsks, 0, 'starting a broadcast does not request microphone permission');
+  assert.deepEqual({...messages.at(-1)}, {type:'kiosk_phone_intercom/broadcast',entry_id:'phone-entry'});
+  assert.equal(card.shadowRoot.querySelector('.status').textContent, 'Starting announcement\u2026');
+  assert.equal([...card.shadowRoot.querySelectorAll('.buttons button')].find(b => b.textContent === 'Cancel').disabled, false,
+    'the announcement can be canceled while devices are connecting');
+  releaseBroadcast();
+  await starting;
+  const audioCount = () => messages.filter(m => m.type === 'kiosk_phone_intercom/audio').length;
+  const beforeAudio = audioCount();
+  const beforePlayback = playbacks;
+  onEvent(connectedAnnouncement);
+  assert.equal(card.shadowRoot.querySelector('.call-hero h2').textContent, 'Announce to all');
+  assert.equal(card.shadowRoot.querySelector('.call-icon ha-icon').getAttribute('icon'), 'mdi:bullhorn');
+  assert.deepEqual([...card.shadowRoot.querySelectorAll('.buttons button')].map(b => b.textContent), ['Hold to talk', 'End announcement']);
+  onEvent({type:'audio', pcm:'AQA='});
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(announcementMicAsks, 0, 'connecting to recipients does not acquire the microphone');
+  assert.equal(audioCount(), beforeAudio, 'announcement starts muted even with hands-free selected for calls');
+  assert.equal(playbacks, beforePlayback, 'a sent announcement is one-way');
+  const announceTalk = card.shadowRoot.querySelector('button.ptt');
+  announceTalk.dispatchEvent(new w.MouseEvent('pointerdown', {button:0,bubbles:true,cancelable:true}));
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(announcementMicAsks, 1);
+  assert.equal(announceTalk.textContent, 'Announcing\u2026 release to mute');
+  captured.onaudioprocess(audioEvent);
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(audioCount(), beforeAudio + 1);
+  assert.equal(messages.at(-1).call_id, 'live-out', 'microphone frames are bound to this announcement');
+  assert.equal(messages.findLast(m => m.type === 'kiosk_phone_intercom/talk').call_id, 'live-out');
+  const announcementContext = card._audio.ctx;
+  const lateAudioCallback = captured.onaudioprocess;
+  announceTalk.dispatchEvent(new w.MouseEvent('pointerup', {button:0,bubbles:true,cancelable:true}));
+  assert.equal(announcementTracksStopped, 1, 'release stops the microphone track immediately');
+  assert.equal(announcementContext.state, 'closed', 'release closes the microphone context immediately');
+  lateAudioCallback(audioEvent);
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(audioCount(), beforeAudio + 1, 'release stops phone announcement audio');
+  assert.deepEqual(messages.filter(m => m.type === 'kiosk_phone_intercom/talk' && m.call_id === 'live-out').map(m => m.on), [true, false]);
+
+  const tick = () => new Promise(r => setTimeout(r, 0));
+  const holdAnnouncement = () => card.shadowRoot.querySelector('button.ptt').dispatchEvent(
+    new w.MouseEvent('pointerdown', {button:0,bubbles:true,cancelable:true}));
+  const askAnnouncementMic = w.navigator.mediaDevices.getUserMedia;
+  let grantMicrophone;
+  w.navigator.mediaDevices.getUserMedia = () => new Promise(resolve => {
+    grantMicrophone = () => resolve({getTracks: () => [{stop: () => { announcementTracksStopped++; }}]});
+  });
+  holdAnnouncement();
+  assert.equal(announceTalk.textContent, 'Opening microphone\u2026');
+  const beforePromptRelease = messages.length;
+  w.dispatchEvent(new w.Event('blur'));
+  assert.equal(announceTalk.textContent, 'Hold to talk');
+  grantMicrophone();
+  await tick();
+  assert.equal(announcementTracksStopped, 2, 'a permission grant after blur immediately stops its track');
+  assert.equal(messages.length, beforePromptRelease, 'the canceled hold sends neither talk nor audio');
+  assert.equal(card._audio, null);
+  w.navigator.mediaDevices.getUserMedia = askAnnouncementMic;
+  holdAnnouncement();
+  await tick();
+  assert.equal(announceTalk.textContent, 'Announcing\u2026 release to mute', 'a fresh hold after permission can talk');
+  captured.onaudioprocess(audioEvent);
+  await tick();
+  assert.equal(audioCount(), beforeAudio + 2);
+  w.dispatchEvent(new w.Event('blur'));
+  await tick();
+
+  let finishResume;
+  FakeAudioContext.prototype.resume = () => new Promise(resolve => { finishResume = resolve; });
+  holdAnnouncement();
+  await tick();
+  const suspendedMic = card._audio.ctx;
+  const beforeResumeRelease = {tracks:announcementTracksStopped, messages:messages.length};
+  announceTalk.dispatchEvent(new w.MouseEvent('pointerup', {button:0,bubbles:true,cancelable:true}));
+  assert.equal(announcementTracksStopped, beforeResumeRelease.tracks + 1, 'release also stops tracks while Web Audio resumes');
+  assert.equal(suspendedMic.state, 'closed');
+  finishResume();
+  await tick();
+  assert.equal(messages.length, beforeResumeRelease.messages, 'a stale context resume cannot start transmitting');
+  FakeAudioContext.prototype.resume = normalResume;
+
+  const releaseTriggers = [
+    ['window blur', () => w.dispatchEvent(new w.Event('blur'))],
+    ['tab hide', () => {
+      Object.defineProperty(w.document, 'hidden', {value:true, configurable:true});
+      w.document.dispatchEvent(new w.Event('visibilitychange'));
+      delete w.document.hidden;
+    }],
+    ['last recipient leaving', () => onEvent({...outgoingAnnouncement, state:'connecting', recipients:0})],
+    ['announcement ended by bridge', () => onEvent({...announcementRoster, reason:'Announcement ended'})],
+    ['WebSocket disconnect', () => {
+      hass.connection.connected = false;
+      hass.connection.dispatchEvent(new w.Event('disconnected'));
+    }],
+    ['card disconnect', () => card.remove()],
+  ];
+  for (const [label, release] of releaseTriggers) {
+    holdAnnouncement();
+    await tick();
+    const ctx = card._audio.ctx;
+    const stoppedBefore = announcementTracksStopped;
+    release();
+    assert.equal(announcementTracksStopped, stoppedBefore + 1, `${label} releases the microphone`);
+    assert.equal(ctx.state, 'closed', `${label} closes the context`);
+    await tick();
+    assert.ok(!messages.some(m => m.action === 'hangup' && m.call_id === 'live-out'), `${label} does not send a hangup`);
+    if (!card.isConnected) { w.document.body.appendChild(card); await tick(); }
+    hass.connection.connected = true;
+    onEvent(connectedAnnouncement);
+    assert.equal(card.shadowRoot.querySelector('button.ptt').textContent, 'Hold to talk', 'a listener never inherits an earlier hold');
+  }
+
+  const existingCallWS = hass.callWS;
+  let finishEnd;
+  hass.callWS = msg => {
+    if (msg.action !== 'hangup') return existingCallWS(msg);
+    messages.push(msg);
+    onEvent({...connectedAnnouncement, state:'ending'});
+    return new Promise(resolve => { finishEnd = () => { onEvent(announcementRoster); resolve(); }; });
+  };
+  holdAnnouncement();
+  await tick();
+  const contextAtEnd = card._audio.ctx;
+  const stoppedBeforeEnd = announcementTracksStopped;
+  const endAnnouncement = card.shadowRoot.querySelector('.buttons .end').onclick();
+  assert.equal(announcementTracksStopped, stoppedBeforeEnd + 1, 'End announcement releases the microphone immediately');
+  assert.equal(contextAtEnd.state, 'closed');
+  assert.equal(card.shadowRoot.querySelector('.status').textContent, 'Ending announcement…');
+  assert.equal(card.shadowRoot.querySelector('.buttons button'), null, 'no controls are available during teardown');
+  finishEnd();
+  await endAnnouncement;
+  assert.equal(messages.at(-1).action, 'hangup');
+  assert.equal(messages.at(-1).call_id, 'live-out');
+  assert.ok(announceButton() && !announceButton().disabled, 'the card returns to idle');
+
+  // Leaving idle for an unrelated call retires the startup request, even if
+  // it has not yet received a WebSocket result.
+  const deferredStarts = [];
+  hass.callWS = msg => {
+    messages.push(msg);
+    return new Promise((resolve, reject) => deferredStarts.push({resolve, reject}));
+  };
+  onEvent({...announcementRoster, announcements:[{id:'earlier',name:'Kitchen',seconds:1}]});
+  const supersededStart = announceButton().onclick();
+  assert.ok(announceButton().disabled, 'a pending start prevents duplicates');
+  assert.ok(card.shadowRoot.querySelector('.saved button.saved-play').disabled);
+  onEvent({type:'state', state:'ringing', caller:'Office', call_id:'new-incoming'});
+  assert.match(card.shadowRoot.querySelector('.status').textContent, /Office is calling/);
+  onEvent(announcementRoster);
+  assert.equal(announceButton().disabled, false, 'idle is available even while the superseded request is pending');
+  const replacementStart = announceButton().onclick();
+  deferredStarts[0].reject(new Error('An obsolete startup error'));
+  await supersededStart;
+  assert.ok(announceButton().disabled, 'the obsolete reply must not clear the replacement start guard');
+  assert.equal(card.shadowRoot.querySelector('.error').textContent, '');
+  deferredStarts[1].resolve();
+  await replacementStart;
+  assert.equal(announceButton().disabled, false);
+
+  for (const [secure, api, error] of [
+    [false, w.navigator.mediaDevices.getUserMedia, /requires a secure HTTPS connection/],
+    [true, undefined, /does not support microphone capture/],
+  ]) {
+    const microphoneAPI = w.navigator.mediaDevices.getUserMedia;
+    Object.defineProperty(w, 'isSecureContext', {value:secure, configurable:true});
+    w.navigator.mediaDevices.getUserMedia = api;
+    await announceButton().onclick();
+    assert.equal(deferredStarts.length, 2, 'unsupported browsers must not alert recipients');
+    assert.match(card.shadowRoot.querySelector('.error').textContent, error);
+    w.navigator.mediaDevices.getUserMedia = microphoneAPI;
+  }
+  hass.callWS = async () => { throw new Error('No devices accepted the announcement'); };
+  await announceButton().onclick();
+  assert.equal(card.shadowRoot.querySelector('.error').textContent, 'No devices accepted the announcement');
+  assert.equal(card._audio, null);
+  hass.callWS = normalCallWS;
+  w.navigator.mediaDevices.getUserMedia = normalMicrophone;
 
   let micAsks = 0;
   const askMicrophone = w.navigator.mediaDevices.getUserMedia;

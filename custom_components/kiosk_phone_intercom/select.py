@@ -1,10 +1,10 @@
 """Select a speech-to-text provider for each phone."""
 from homeassistant.components.select import SelectEntity
 from homeassistant.core import callback
-from homeassistant.exceptions import Unauthorized
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.event import async_track_state_added_domain, async_track_state_removed_domain
 
+from .access import async_require_admin
 from .const import STT_ENTITY
 from .notification_settings import device_info
 
@@ -51,12 +51,8 @@ class SpeechToTextSelect(SelectEntity):
         self.async_write_ha_state()
 
     async def async_select_option(self, option):
-        # A provider can receive private audio. EntityCategory.CONFIG is only
-        # a UI grouping, so keep changes restricted to authenticated admins.
-        user_id = self._context.user_id if self._context else None
-        user = await self.hass.auth.async_get_user(user_id) if user_id else None
-        if not user or not user.is_active or not user.is_admin:
-            raise Unauthorized(user_id=user_id, entity_id=self.entity_id)
+        # A provider can receive private audio.
+        await async_require_admin(self)
         self.hass.config_entries.async_update_entry(
             self.entry, data={**self.entry.data, STT_ENTITY: '' if option == NO_PROVIDER else option})
         self.async_write_ha_state()

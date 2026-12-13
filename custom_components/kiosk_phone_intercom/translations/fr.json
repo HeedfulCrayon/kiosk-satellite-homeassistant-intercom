@@ -57,7 +57,7 @@
     },
     "error": {
       "invalid_notify": "Sélectionnez une entité de notification Companion activée disposant d’une action de notification.",
-      "invalid_key": "Saisissez la clé partagée.",
+      "invalid_key": "Saisissez une clé partagée d’au moins 16 caractères.",
       "invalid_user": "Choisissez un utilisateur Home Assistant actif.",
       "port_in_use": "Un autre téléphone utilise déjà ce port.",
       "network_unavailable": "Aucun réseau IPv4 local activé n’est disponible. Vérifiez les paramètres réseau de Home Assistant et réessayez.",

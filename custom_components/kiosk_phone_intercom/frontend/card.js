@@ -380,6 +380,13 @@ class KioskPhoneIntercomCard extends HTMLElement {
       if (starting || this._sendingAnnouncement) this._render();
     };
     this._onBlur = () => { if (this._pttMode()) this._setTalking(false); };
+    // The card DOM is rebuilt on every render, so the live region must be a
+    // persistent sibling or screen readers never see the change.
+    this._liveRegion = document.createElement('div');
+    this._liveRegion.className = 'intercom-live-region';
+    this._liveRegion.setAttribute('aria-live', 'polite');
+    this._liveRegion.setAttribute('aria-atomic', 'true');
+    this._liveRegion.style.cssText = 'position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap';
     this._onVisibility = () => {
       if (document.hidden) {
         this._videoDial = null;
@@ -795,7 +802,10 @@ class KioskPhoneIntercomCard extends HTMLElement {
       const report = document.createElement('p'); report.className = 'diagnostics';
       details.append(summary, report); box.append(details);
     }
-    this.shadowRoot.replaceChildren(card);
+    const announcement = [this._state === 'idle' ? '' : card.querySelector('.status')?.textContent,
+      card.querySelector('.error')?.textContent].filter(Boolean).join(' ');
+    this._announce(announcement);
+    this.shadowRoot.replaceChildren(card, this._liveRegion);
     if (focus?.announcementId && this._state === 'idle') {
       const buttons = [...card.querySelectorAll('.saved-actions button:not(:disabled)')];
       const matching = buttons.find(b => b.dataset.announcementId === focus.announcementId &&
@@ -872,10 +882,14 @@ class KioskPhoneIntercomCard extends HTMLElement {
       }
     });
   }
+  _announce(text) {
+    if (this._liveRegion && this._liveRegion.textContent !== text) this._liveRegion.textContent = text;
+  }
   _showError(e, template) {
     this._setError(e, template);
     const error = this.shadowRoot.querySelector('.error');
     if (error) error.textContent = this._errorText();
+    this._announce(this._errorText());
   }
   async _act(action) {
     const callId = this._callId;

@@ -566,7 +566,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     const callStyles = document.createElement('style');
     callStyles.textContent = `
       .saved-transcript{margin:0 0 12px;color:var(--secondary-text-color);overflow-wrap:anywhere;white-space:pre-wrap}
-      button.saved-play,button[data-announcement-action=delete]{display:inline-grid;place-items:center;min-width:44px;min-height:44px;padding:8px;flex-shrink:0}
+      .roster-actions button,button.saved-play,button[data-announcement-action=delete]{display:inline-grid;place-items:center;min-width:44px;min-height:44px;padding:8px;flex-shrink:0}
       .saved .kiosk{flex-wrap:wrap}
       .saved-actions{display:flex;flex-wrap:wrap;gap:8px}
       .saved-actions button{margin:0}
@@ -594,7 +594,8 @@ class KioskPhoneIntercomCard extends HTMLElement {
       .intercom-remote[hidden]{display:none}
       .intercom-self{display:block;width:28%;min-width:96px;max-width:180px;margin-top:8px;border-radius:8px;transform:scaleX(-1)}
       .intercom-self[hidden],.intercom-camera[hidden]{display:none}
-      .roster-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:4px}
+      .roster-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}
+      .roster-actions button{margin:0}
     `;
     card.append(callStyles);
     card.querySelector('h2').textContent = this._t('Phone intercom');
@@ -656,11 +657,22 @@ class KioskPhoneIntercomCard extends HTMLElement {
         const title = document.createElement('div'); title.textContent = kiosk.name || kiosk.id;
         const status = document.createElement('small'); status.textContent = this._kioskStatus(kiosk.status); title.append(status);
         const actions = document.createElement('div'); actions.className = 'roster-actions';
-        const call = document.createElement('button'); call.textContent = this._t('Call'); call.disabled = starting || kiosk.status !== 'ready';
-        call.onclick = () => this._startCall(kiosk.id); actions.append(call);
+        const addCall = (label, symbol, disabled, video = false) => {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.title = this._t(label);
+          button.setAttribute('aria-label', button.title);
+          const icon = document.createElement('ha-icon');
+          icon.setAttribute('icon', symbol);
+          icon.setAttribute('aria-hidden', 'true');
+          button.append(icon);
+          button.disabled = disabled;
+          button.onclick = () => this._startCall(kiosk.id, video);
+          actions.append(button);
+        };
+        addCall('Call', 'mdi:phone', starting || kiosk.status !== 'ready');
         if (kiosk.status === 'ready' && kiosk.video === true && this._video.canReceive()) {
-          const video = document.createElement('button'); video.textContent = this._t('Video call');
-          video.disabled = starting; video.onclick = () => this._startCall(kiosk.id, true); actions.append(video);
+          addCall('Video call', 'mdi:video', starting, true);
         }
         row.append(title,actions); roster.append(row);
       }

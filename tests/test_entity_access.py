@@ -5,8 +5,10 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from homeassistant.exceptions import Unauthorized
 
+from custom_components.kiosk_phone_intercom.select import SpeechToTextSelect
 from custom_components.kiosk_phone_intercom.switch import (
-    DoNotDisturbSwitch, IntercomEncryptionSwitch, PersistentNotificationSwitch)
+    DoNotDisturbSwitch, IntercomEncryptionSwitch, PersistentNotificationSwitch,
+    PlayAnnouncementsLiveSwitch)
 from custom_components.kiosk_phone_intercom.text import NotificationText
 
 USERS = {
@@ -28,7 +30,8 @@ def entity_for(cls, user_id, *args):
                 e.options.update(kw.get('options', {})), setattr(e, 'data', kw.get('data', e.data)))),
             async_reload=AsyncMock(return_value=True)),
         data={})
-    entity._context = SimpleNamespace(user_id=user_id) if user_id else None
+    # user_id=None models an automation/system call: context, but no user.
+    entity._context = SimpleNamespace(user_id=user_id)
     entity.entity_id = 'switch.test'
     entity.async_write_ha_state = Mock()
     return entity, entry
@@ -78,3 +81,37 @@ async def test_admin_can_change_notification_text():
     entity, entry = entity_for(NotificationText, 'admin', 'notification_channel', 'Channel', 'mdi:bell')
     await entity.async_set_value('alerts')
     assert entry.options['notification_channel'] == 'alerts'
+
+
+async def test_automation_without_user_can_use_everyday_controls():
+    # Quiet-hours automations carry no user_id; they must still toggle DND
+    # and live announcements.
+    entity, entry = entity_for(DoNotDisturbSwitch, None)
+    await entity.async_turn_on()
+    assert entry.options['do_not_disturb'] is True
+    entity, entry = entity_for(PlayAnnouncementsLiveSwitch, None)
+    await entity.async_turn_off()
+    assert entry.options['play_announcements_live'] is False
+    # No context at all is likewise system-originated.
+    entity, entry = entity_for(DoNotDisturbSwitch, None)
+    entity._context = None
+    await entity.async_turn_on()
+    assert entry.options['do_not_disturb'] is True
+
+
+@pytest.mark.parametrize('user_id', ['owner', 'other', None])
+async def test_stt_select_is_admin_only(user_id):
+    entity, entry = entity_for(SpeechToTextSelect, user_id)
+    with pytest.raises(Unauthorized):
+        await entity.async_select_option('stt.whisper')
+    assert 'stt_entity' not in entry.data
+
+
+async def test_owner_can_toggle_live_announcements_but_others_cannot():
+    entity, entry = entity_for(PlayAnnouncementsLiveSwitch, 'owner')
+    await entity.async_turn_off()
+    assert entry.options['play_announcements_live'] is False
+    entity, entry = entity_for(PlayAnnouncementsLiveSwitch, 'other')
+    with pytest.raises(Unauthorized):
+        await entity.async_turn_off()
+    assert entry.options == {}

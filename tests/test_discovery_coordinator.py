@@ -64,7 +64,7 @@ async def test_discovery_exposes_only_boolean_video_capability(advertised, expec
     await discovery.probe(peer)
 
     assert discovery.snapshot() == [
-        {'id': 'kitchen', 'name': 'Kitchen', 'status': 'ready', 'video': expected},
+        {'id': 'kitchen', 'name': 'Kitchen', 'status': 'ready', 'video': expected, 'announce': True},
     ]
 
 
@@ -126,6 +126,7 @@ def test_stale_peers_and_junk_generations_are_evicted():
     import time
     discovery, peer = phone(IdentityCoordinator(), Session([], identity()), 'correct')
     now = time.monotonic()
+    peer.instance = 'kitchen._kiosk-satellite._tcp.local.'
     peer.last_seen = now - 601
     discovery.generations[peer.instance] = (1, now - 601)
     discovery.generations['junk._kiosk-satellite._tcp.local.'] = (2, now - 601)
@@ -136,6 +137,8 @@ def test_stale_peers_and_junk_generations_are_evicted():
     assert list(discovery.peers) == ['office']
     # A live peer keeps its generation entry even when it is old.
     assert list(discovery.generations) == ['fresh']
+    # Evicted names are retained (bounded) for re-resolution retry.
+    assert set(discovery.evicted) == {peer.instance, 'junk._kiosk-satellite._tcp.local.'}
 
 
 async def test_invalid_service_names_never_enter_generations():
@@ -157,5 +160,84 @@ async def test_probe_identifies_virtual_phones_by_version(version, is_phone):
     await discovery.probe(peer)
     assert peer.status == 'dnd'
     assert peer.is_phone is is_phone
-    # Roster display stays 'dnd' either way.
+    # Roster display stays 'dnd' either way, but only a DND phone (not a
+    # DND kiosk) can still receive a phone-originated announcement.
     assert discovery.snapshot()[0]['status'] == 'dnd'
+    assert discovery.snapshot()[0]['announce'] is is_phone
+
+
+@pytest.mark.parametrize(('status', 'is_phone', 'announce'), [
+    ('ready', False, True), ('ready', True, True),
+    ('dnd', True, True), ('dnd', False, False),
+    ('off', True, False), ('key', True, False), ('tls', True, False),
+    ('unreachable', True, False), ('checking', True, False),
+])
+def test_snapshot_announce_eligibility(status, is_phone, announce):
+    discovery, peer = phone(IdentityCoordinator(), Session([], identity()), 'correct')
+    peer.status, peer.is_phone = status, is_phone
+    assert discovery.snapshot()[0]['announce'] is announce
+    assert peer.can_receive_announcement is announce
+
+
+async def test_evicted_peer_returns_when_http_recovers_without_txt_change(monkeypatch):
+    import time
+    from custom_components.kiosk_phone_intercom import discovery as discovery_module
+    monkeypatch.setattr(discovery_module, 'PROBE_INTERVAL', 0)
+    session = Session([200], identity())
+    discovery, peer = phone(IdentityCoordinator(), session, 'correct')
+    discovery.bridge.virtual_id = 'self-phone'
+    discovery.zc = object()
+    peer.instance = 'kitchen._kiosk-satellite._tcp.local.'
+    await discovery.probe(peer)
+    assert peer.status == 'ready'
+    now = time.monotonic()
+    peer.last_seen = now - 601
+    assert discovery._evict_stale(now) == ['kitchen']
+    assert discovery.peers == {} and peer.instance in discovery.evicted
+
+    # The service is still advertised with the same TXT; only HTTP is down.
+    class CachedInfo:
+        port = 2324
+        decoded_properties = {'id': 'kitchen', 'name': 'Kitchen', 'port': '2324'}
+        def __init__(self, service_type, name):
+            assert name == peer.instance
+        def load_from_cache(self, zc):
+            return True
+        async def async_request(self, zc, timeout):
+            raise AssertionError('cache hit must not need a fresh request')
+        def parsed_addresses(self, version):
+            return ['192.168.1.2']
+    monkeypatch.setattr(discovery_module, 'AsyncServiceInfo', CachedInfo)
+
+    session.statuses = [503]
+    await discovery._retry_evicted(now + 31)
+    assert discovery.peers == {}, 'identity still down: peer stays evicted'
+    next_retry, backoff, expires = discovery.evicted[peer.instance]
+    assert backoff == 60 and next_retry == now + 31 + 60
+    assert expires > now + 3600, 'still advertised: retention is renewed'
+
+    # HTTP recovers; no TXT change or discovery event happens.
+    session.statuses = [200]
+    await discovery._retry_evicted(next_retry)
+    assert discovery.evicted == {}
+    restored = discovery.peers['kitchen']
+    assert restored.status == 'ready' and restored.intercom_port == 8767
+    assert discovery.snapshot()[0]['announce'] is True
+
+
+async def test_evicted_retention_is_bounded_and_expires():
+    import time
+    from custom_components.kiosk_phone_intercom.discovery import EVICTED_MAX, SERVICE
+    discovery, _ = phone(IdentityCoordinator(), Session([], identity()), 'correct')
+    now = time.monotonic()
+    for index in range(EVICTED_MAX + 50):
+        discovery._remember_evicted(f'peer-{index}.' + SERVICE, now + index)
+    assert len(discovery.evicted) == EVICTED_MAX
+    # A name that stopped advertising is forgotten after its expiry, and a
+    # not-yet-due retry is left alone.
+    discovery.evicted = {
+        'gone.' + SERVICE: (now - 1, 30, now - 1),
+        'later.' + SERVICE: (now + 100, 30, now + 1000),
+    }
+    await discovery._retry_evicted(now)
+    assert list(discovery.evicted) == ['later.' + SERVICE]

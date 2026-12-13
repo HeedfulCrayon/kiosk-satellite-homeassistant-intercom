@@ -70,13 +70,13 @@ Video has been verified with a simulated kiosk and Chromium, not on physical iOS
 
 ### Do not disturb
 
-Open the phone's device in **Settings → Devices & services** and turn on **Do not disturb** to block new incoming calls and their notifications. You can still call a kiosk, and a call that is already ringing or connected continues. Each phone remembers its setting when Home Assistant restarts. To schedule quiet hours, use the switch in a Home Assistant automation. An announcement that is already playing continues, the same way a connected call does.
+Open the phone's device in **Settings → Devices & services** and turn on **Do not disturb** to block new incoming calls and their notifications. Announcements are still accepted, but they are not played live; the audio is saved under **Saved announcements** for playback later, with the usual text notification. You can still call a kiosk, and a call that is already ringing or connected continues. Each phone remembers its setting when Home Assistant restarts. To schedule quiet hours, use the switch in a Home Assistant automation. An announcement that is already playing continues, the same way a connected call does.
 
 ### Announcements
 
-On the **Phone intercom** card, tap **Announce to all** to start a live, one-way announcement to available intercom devices. Once connected, press and hold **Hold to talk** to speak, release to mute, and tap **End announcement** when done. Busy, offline, or Do not disturb devices are skipped. Keep the dashboard open and allow microphone access when prompted.
+On the **Phone intercom** card, tap **Announce to all** to start a live, one-way announcement to available intercom devices. Once connected, press and hold **Hold to talk** to speak, release to mute, and tap **End announcement** when done. Busy or offline devices are skipped, as are kiosks on Do not disturb. A phone from this integration on Do not disturb still receives the announcement and saves the audio for later playback instead of playing it live. Keep the dashboard open and allow microphone access when prompted.
 
-**Announce to all** on a kiosk includes this phone when the phone is idle and not on Do not disturb. By default the phone plays the audio as it arrives and shows who is speaking. **Dismiss** leaves the announcement. **Reply** calls that kiosk back as a normal call. Nothing said on the phone is sent into the announcement.
+**Announce to all** on a kiosk includes this phone when the phone is idle. By default the phone plays the audio as it arrives and shows who is speaking; on Do not disturb it saves the audio for later playback instead. **Dismiss** leaves the announcement. **Reply** calls that kiosk back as a normal call. Nothing said on the phone is sent into the announcement.
 
 Use the phone's **Audible announcements** switch to choose how it receives the next broadcast. **On** plays the original audio on the open Phone Intercom dashboard without sending a duplicate push notification. Tap **Enable announcement audio** on the card if your browser blocks automatic playback. **Off** sends one text notification to the Companion app instead of playing live audio. Both modes keep up to five recordings under **Saved announcements** until the phone integration reloads. Use **Play** to replay a recording, or **Delete** and **Delete permanently** to remove it and its transcript without affecting other recordings. Audible announcements are not background playback when the dashboard is closed.
 
@@ -84,7 +84,7 @@ Choose a **Speech-to-text entity** (such as Whisper) during setup or from the ph
 
 A selected provider automatically transcribes saved broadcasts in either mode. With **None**, no audio is sent to a provider. When transcription succeeds, the text appears below that recording's **Play** button and is included in the text notification when audible announcements are off. If there is no transcript, the notification names the sending kiosk instead. On upgrade, a provider selected while the old transcription switch was off is cleared; select it again if you want transcription.
 
-A phone that is already in a call or listening to an announcement answers Busy, so the kiosk skips it and keeps talking to everyone else. Do not disturb answers Do not disturb. The phone tells the kiosk it is done on the audio connection. It does not send the call hang-up that would stop the announcement for the other kiosks.
+A phone that is already in a call or listening to an announcement answers Busy, so the kiosk skips it and keeps talking to everyone else. Do not disturb refuses calls but still accepts announcements for saved playback. The phone tells the kiosk it is done on the audio connection. It does not send the call hang-up that would stop the announcement for the other kiosks.
 
 ### Incoming-call notifications
 

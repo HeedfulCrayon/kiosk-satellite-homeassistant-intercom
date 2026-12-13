@@ -265,6 +265,10 @@ async def async_setup_entry(hass, entry):
         if bridge.runner:
             with suppress(Exception):
                 await bridge.stop()
+        if isinstance(exc, OSError):
+            # A bind race or a network that is not up yet at boot should
+            # retry instead of failing the entry permanently.
+            raise ConfigEntryNotReady(f'Cannot start LAN listener or discovery: {exc}') from exc
         raise HomeAssistantError(f'Cannot start LAN listener or discovery: {exc}') from exc
 
     @callback
@@ -276,10 +280,37 @@ async def async_setup_entry(hass, entry):
             hass.async_create_task(bridge.end(notify_peer=True, expected=c))
 
     remove_listener = hass.bus.async_listen('mobile_app_notification_action', on_notification)
-    hass.data[DOMAIN].setdefault('entries', {})[entry.entry_id] = {'bridge': bridge, 'subscribers': subscribers, 'entry': entry,
-                                    'announcer': announcer, 'discovery': discovery, 'remove_listener': remove_listener}
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    active = {'bridge': bridge, 'subscribers': subscribers, 'entry': entry,
+              'announcer': announcer, 'discovery': discovery, 'remove_listener': remove_listener}
+    hass.data[DOMAIN].setdefault('entries', {})[entry.entry_id] = active
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except Exception:
+        # Do not leave a listening bridge behind for a failed entry.
+        hass.data[DOMAIN].get('entries', {}).pop(entry.entry_id, None)
+        with suppress(Exception):
+            await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+        await _stop_active(active)
+        raise
     return True
+
+
+async def _stop_active(active):
+    """Stop every component, even when one of them fails."""
+    first_error = None
+    try:
+        active['remove_listener']()
+    except Exception as exc:
+        first_error = exc
+    for key in ('announcer', 'discovery', 'bridge'):
+        try:
+            await active[key].stop()
+        except Exception as exc:
+            if first_error is None:
+                first_error = exc
+            _LOGGER.exception('Could not stop intercom %s', key)
+    if first_error is not None:
+        raise first_error
 
 
 async def async_unload_entry(hass, entry):
@@ -287,10 +318,7 @@ async def async_unload_entry(hass, entry):
         return False
     active = hass.data[DOMAIN].get('entries', {}).pop(entry.entry_id, None)
     if active:
-        active['remove_listener']()
-        await active['announcer'].stop()
-        await active['discovery'].stop()
-        await active['bridge'].stop()
+        await _stop_active(active)
     return True
 
 

@@ -322,6 +322,24 @@ async def test_announcement_plays_and_ends_without_hanging_up_the_kiosk(setup_pe
     assert (await follow.json())['status'] == 'ringing'
 
 
+async def test_second_announcement_audio_socket_is_rejected(setup_peer):
+    bridge, base, port, signals, events, notifications, client = setup_peer
+    await invite(client, base, port, call='announce-1', kind='broadcast')
+    pcm = b'\x01\x00\xff\x7f'
+    async with client.ws_connect(base.replace('http:', 'ws:') + '/api/intercom/audio/announce-1',
+                                  params={'token': token('announce-1')}) as ws:
+        assert await ws.receive_json() == {'type': 'talk', 'on': False}
+        duplicate = await client.get(base + '/api/intercom/audio/announce-1',
+                                     params={'token': token('announce-1')})
+        assert duplicate.status == 403
+        await ws.send_bytes(pcm)
+        await ws.send_json({'type': 'end'})
+        await asyncio.wait_for(ws.receive(), 2)
+    assert bridge.call is None
+    saved = bridge.snapshot()['announcements']
+    assert len(saved) == 1 and bridge.announcement_pcm(saved[0]['id']) == pcm
+
+
 async def test_dismissing_an_announcement_tells_only_this_phones_audio_socket(setup_peer):
     bridge, base, port, signals, _, _, client = setup_peer
     await invite(client, base, port, call='announce-1', kind='broadcast')
@@ -335,12 +353,46 @@ async def test_dismissing_an_announcement_tells_only_this_phones_audio_socket(se
     assert bridge.call is None
 
 
-async def test_do_not_disturb_and_a_live_call_skip_announcements(setup_peer, phone_options):
-    bridge, base, port, signals, _, notifications, client = setup_peer
+async def test_do_not_disturb_saves_announcements_but_refuses_calls(setup_peer, phone_options):
+    bridge, base, port, signals, events, notifications, client = setup_peer
+    delivered = []
+
+    async def on_saved(saved):
+        delivered.append(saved)
+
+    bridge.on_announcement = on_saved
+    # Audible announcements are on; Do not disturb still keeps it silent.
     phone_options['dnd'] = True
-    refused = await invite(client, base, port, call='quiet', kind='broadcast')
+    accepted = await invite(client, base, port, call='quiet', kind='broadcast')
+    assert await accepted.json() == {'status': 'listening', 'video': False}
+    snap = bridge.snapshot()
+    assert (snap['state'], snap['kind'], snap['live']) == ('listening', 'broadcast', False)
+    pcm = b'\x01\x00\xff\x7f'
+    async with client.ws_connect(base.replace('http:', 'ws:') + '/api/intercom/audio/quiet',
+                                  params={'token': token('quiet')}) as ws:
+        assert await ws.receive_json() == {'type': 'talk', 'on': False}
+        await ws.send_bytes(pcm)
+        for _ in range(100):
+            if bridge.call and bridge.call.recorded:
+                break
+            await asyncio.sleep(.001)
+        await ws.send_json({'type': 'end'})
+        await asyncio.wait_for(ws.receive(), 2)
+    assert bridge.call is None and signals == []
+    assert not [event for event, _ in events if event.get('type') == 'audio']
+    saved = bridge.snapshot()['announcements']
+    assert len(saved) == 1 and bridge.announcement_pcm(saved[0]['id']) == pcm
+    for _ in range(100):
+        if delivered:
+            break
+        await asyncio.sleep(.001)
+    # audible=False is what sends the saved-announcement text notification.
+    assert len(delivered) == 1 and delivered[0].audible is False and delivered[0].pcm == pcm
+
+    refused = await invite(client, base, port, call='quiet-call')
     assert await refused.json() == {'status': 'dnd'}
-    assert notifications == [] and bridge.call is None and signals == []
+    assert bridge.call is None
+
     phone_options['dnd'] = False
     assert (await (await invite(client, base, port, call='call1')).json())['status'] == 'ringing'
     busy = await invite(client, base, port, call='during-call', kind='broadcast')

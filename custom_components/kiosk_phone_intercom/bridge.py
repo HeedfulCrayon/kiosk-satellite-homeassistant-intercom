@@ -23,6 +23,8 @@ BROADCAST_DURATION = 600
 BROADCAST_QUEUE_SIZE = 12
 BROADCAST_IO_TIMEOUT = 2
 BROADCAST_DRAIN_TIMEOUT = 2
+AUDIO_IO_TIMEOUT = 2
+PHONE_VERSION = 'bridge-0.5'  # Virtual phones from this integration advertise this version.
 LAN_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in
                      ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '169.254.0.0/16'))
 
@@ -207,6 +209,7 @@ class Bridge:
         self.discovery = None
         self.last_reason = ''
         self.broadcast_tasks = set()
+        self.background_tasks = set()
         self.video_generation = 0
 
     def snapshot(self):
@@ -274,10 +277,37 @@ class Bridge:
             await self.session.close()
             raise
 
+    def _spawn(self, coro):
+        """Run background work that stop() can still cancel on unload."""
+        task = asyncio.create_task(coro)
+        self.background_tasks.add(task)
+
+        def done(finished):
+            self.background_tasks.discard(finished)
+            error = None if finished.cancelled() else finished.exception()
+            if error is not None:
+                _LOGGER.error('Intercom background task failed',
+                              exc_info=(type(error), error, error.__traceback__))
+
+        task.add_done_callback(done)
+        return task
+
     async def stop(self):
         await self.end(notify_peer=True)
         if self.broadcast_tasks:
             await asyncio.gather(*self.broadcast_tasks, return_exceptions=True)
+        # Give notifications and socket closes a moment to finish, then
+        # cancel the rest so nothing fires after the entry is unloaded.
+        # Ending a call can spawn follow-up work, so re-check the set.
+        for _ in range(3):
+            if not self.background_tasks:
+                break
+            _, pending = await asyncio.wait(self.background_tasks, timeout=AUDIO_IO_TIMEOUT)
+            if pending:
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                break
         if self.runner:
             await self.runner.cleanup()
         if self.session:
@@ -312,7 +342,7 @@ class Bridge:
     async def identity(self, request):
         if not self._is_lan(request):
             raise web.HTTPForbidden()
-        return web.json_response({'id': self.virtual_id, 'name': self.display_name, 'version': 'bridge-0.5',
+        return web.json_response({'id': self.virtual_id, 'name': self.display_name, 'version': PHONE_VERSION,
                                   'enabled': True, 'endpoint': {'port': self.intercom_port, 'tls': self.tls},
                                   'key': fingerprint(self.key), 'dnd': self.do_not_disturb(), 'video': True})
 
@@ -341,15 +371,18 @@ class Bridge:
         if not self.verifier.verify(self._bearer(request), call_id, sender):
             raise web.HTTPForbidden()
         async with self.lock:
-            if self.do_not_disturb():
+            listening = kind == 'broadcast'
+            # Do not disturb refuses calls, but announcements are still
+            # accepted and saved for later playback instead of played live.
+            quiet = self.do_not_disturb()
+            if quiet and not listening:
                 return web.json_response({'status': 'dnd'})
             if self.call:
                 return web.json_response({'status': 'busy'})
             self.last_reason = ''
-            listening = kind == 'broadcast'
             c = Call(call_id, sender, request.remote, port, name, 'KPI_DECLINE_' + secrets.token_urlsafe(24),
                      state='listening' if listening else 'ringing', kind=kind,
-                     audible=bool(self.play_announcements_live()) if listening else True)
+                     audible=bool(self.play_announcements_live()) and not quiet if listening else True)
             c.video_available = not listening and isinstance(body.get('video'), dict)
             c.remote_camera = c.video_available and body['video'].get('camera') is True
             c.incoming_budget = AudioBudget()
@@ -359,7 +392,7 @@ class Bridge:
             # within 10 seconds. A call still rings for 35.
             c.timer = asyncio.create_task(self._expire(c, 10 if listening else 35, 'hangup' if listening else 'missed'))
             self._publish_state()
-            asyncio.create_task(self._notify_safely(c))
+            self._spawn(self._notify_safely(c))
         return web.json_response({'status': 'listening' if kind == 'broadcast' else 'ringing', 'video': c.video_available})
 
     async def _notify_safely(self, c):
@@ -418,7 +451,7 @@ class Bridge:
                 self._publish_state()
                 if c.video_socket is not None:
                     self._video_queue(c, {'type': 'key'})
-                asyncio.create_task(self._connect_outgoing(c))
+                self._spawn(self._connect_outgoing(c))
         else:
             self.last_reason = {'decline':'Call declined', 'missed':'No answer',
                                 'cancel':'Call cancelled', 'hangup':'Call ended'}[action]
@@ -439,7 +472,7 @@ class Bridge:
     def _invite_payload(self, c):
         payload = {'call': c.call_id, 'kind': c.kind,
                    'from': {'id': self.virtual_id, 'name': self.display_name,
-                            'address': self.local_ip, 'port': self.intercom_port, 'version': 'bridge-0.5', 'tls': self.tls}}
+                            'address': self.local_ip, 'port': self.intercom_port, 'version': PHONE_VERSION, 'tls': self.tls}}
         if c.kind == 'broadcast' or c.video_available:
             payload['video'] = {'camera': False}
         return payload
@@ -489,7 +522,7 @@ class Bridge:
             await self._send_signal(c, 'cancel')
             raise ValueError('Call ended before the kiosk responded')
         if c.video_available and data.get('video') is True:
-            asyncio.create_task(self._connect_video(c))
+            self._spawn(self._connect_video(c))
         elif c.video_available:
             c.video_available = False
             c.video_failed = True
@@ -544,8 +577,13 @@ class Bridge:
         try:
             await asyncio.wait_for(discovery.probe(peer), 8)
             session = self.session
+            # Do not disturb kiosks are skipped, but a phone in this
+            # integration still accepts the announcement and saves the
+            # audio for later playback, so it stays invited.
             if (not active() or not session or discovery.closed
-                    or discovery.peers.get(peer.kiosk_id) is not peer or peer.status != 'ready'):
+                    or discovery.peers.get(peer.kiosk_id) is not peer
+                    or not (peer.status == 'ready'
+                            or (peer.status == 'dnd' and peer.is_phone))):
                 return
             b.eligible = True
             endpoint = peer.address, peer.intercom_port
@@ -771,11 +809,11 @@ class Bridge:
                     task.cancel()
             return
         if self.call_ended and not c.outgoing:
-            asyncio.create_task(self._clear_notification_safely(c))
+            self._spawn(self._clear_notification_safely(c))
         if c.video_socket is not None:
-            asyncio.create_task(c.video_socket.close())
+            self._spawn(c.video_socket.close())
         if c.video_data and c.video_data.browser_socket is not None:
-            asyncio.create_task(c.video_data.browser_socket.close())
+            self._spawn(c.video_data.browser_socket.close())
         if c.kind == 'broadcast':
             # Announce to all fans one invite out to every kiosk. An HTTP
             # hangup is the signal that ends that whole announcement, so
@@ -901,7 +939,7 @@ class Bridge:
             writer.cancel()
             await asyncio.gather(writer, return_exceptions=True)
             if v.browser_socket is not None:
-                asyncio.create_task(v.browser_socket.close())
+                self._spawn(v.browser_socket.close())
             if c.video_socket is ws:
                 c.video_socket = None
                 c.video_data = None
@@ -1139,17 +1177,22 @@ class Bridge:
         c = self.call
         expected_state = 'listening' if c and c.kind == 'broadcast' else 'connecting'
         if (not self._is_lan(request) or not c or request.remote != c.address or c.call_id != request.match_info['call_id']
-            or c.state != expected_state or not self.verifier.verify(request.query.get('token', ''), c.call_id, c.caller_id)):
+            or c.state != expected_state or c.socket is not None
+            or not self.verifier.verify(request.query.get('token', ''), c.call_id, c.caller_id)):
             raise web.HTTPForbidden()
         ws = web.WebSocketResponse(max_msg_size=MAX_PCM, heartbeat=20)
         await ws.prepare(request)
-        if self.call is not c or c.state != expected_state:
+        if self.call is not c or c.state != expected_state or c.socket is not None:
             await ws.close()
             return ws
         await self._relay_audio(c, ws)
         return ws
 
     async def _relay_audio(self, c, ws):
+        if c.socket is not None:
+            # A second audio socket must not replace the live one.
+            await ws.close()
+            return
         c.socket = ws
         # An announcement stays listen-only. A call becomes a conversation.
         if c.kind != 'broadcast':
@@ -1205,7 +1248,7 @@ class Bridge:
             self.saved_announcements.pop(0)
         self._publish_state()
         if self.on_announcement:
-            asyncio.create_task(self._deliver_announcement(saved))
+            self._spawn(self._deliver_announcement(saved))
         return saved
 
     async def _deliver_announcement(self, saved):
@@ -1278,7 +1321,11 @@ class Bridge:
                     return
                 if not c.outgoing_budget.allow(len(pcm)):
                     raise ValueError('Audio rate limit exceeded')
-                await c.socket.send_bytes(pcm)
+                try:
+                    await asyncio.wait_for(c.socket.send_bytes(pcm), AUDIO_IO_TIMEOUT)
+                except TimeoutError:
+                    self._audio_send_timed_out(c)
+                    raise ValueError('Audio connection lost') from None
         finally:
             c.send_waiters -= 1
 
@@ -1294,4 +1341,16 @@ class Bridge:
             return
         async with c.send_lock:
             if self.call is c and c.state == 'in_call' and c.talking == on and c.talk_segment == segment:
-                await c.socket.send_json({'type': 'talk', 'on': on})
+                try:
+                    await asyncio.wait_for(c.socket.send_json({'type': 'talk', 'on': on}), AUDIO_IO_TIMEOUT)
+                except TimeoutError:
+                    self._audio_send_timed_out(c)
+                    raise ValueError('Audio connection lost') from None
+
+    def _audio_send_timed_out(self, c):
+        # A kiosk that stops reading would otherwise wedge push-to-talk
+        # behind the send lock until the in-call cap expires.
+        _LOGGER.warning('Kiosk audio send timed out; ending the call')
+        if self.call is c:
+            self.last_reason = 'Audio connection lost'
+            self._spawn(self.end(notify_peer=True, expected=c))

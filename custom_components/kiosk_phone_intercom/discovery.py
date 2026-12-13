@@ -1,6 +1,6 @@
 """Discover kiosk services and probe their public intercom identity."""
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import ipaddress
 import logging
 import re
@@ -12,13 +12,14 @@ from aiohttp import ClientError
 from zeroconf import IPVersion, ServiceStateChange
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo
 from .auth import fingerprint
-from .bridge import LAN_NETWORKS, read_kiosk_json
+from .bridge import LAN_NETWORKS, PHONE_VERSION, read_kiosk_json
 
 _LOGGER = logging.getLogger(__name__)
 SERVICE = '_kiosk-satellite._tcp.local.'
 MAX_PEERS = 64
 _HOST = re.compile(r'^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$', re.I)
 PROBE_INTERVAL = 1.1  # Kiosk Satellite allows one identity probe per source IP per second.
+PEER_TTL = 600  # Evict peers that have not answered a probe for 10 minutes.
 
 
 class ProbeRateLimited(Exception):
@@ -100,7 +101,9 @@ class Peer:
     admin_origin: str = ''
     dns_name: str = ''
     version: str = ''
+    is_phone: bool = False  # A virtual phone from this integration, not a kiosk.
     video: bool = False
+    last_seen: float = field(default_factory=time.monotonic)
 
     def management_origin(self):
         if self.admin_origin:
@@ -143,21 +146,28 @@ class KioskDiscovery:
             if removed:
                 self.bridge._publish_state()
         else:
-            if len(name) > 255 or len(self.tasks) >= 128:
+            if not self._valid_service_name(name) or len(self.tasks) >= 128:
                 return
             if name not in self.generations and len(self.generations) >= 128:
                 return
             self._next_generation += 1
             generation = self._next_generation
-            self.generations[name] = generation
+            self.generations[name] = (generation, time.monotonic())
             self._task(self._resolve(zeroconf, service_type, name, generation))
+
+    @staticmethod
+    def _valid_service_name(name):
+        if not isinstance(name, str) or len(name) > 255 or not name.endswith(SERVICE):
+            return False
+        instance = name[:-len(SERVICE)].rstrip('.')
+        return bool(instance) and len(instance) <= 128 and all(c.isprintable() for c in instance)
 
     async def _resolve(self, zeroconf, service_type, name, generation):
         try:
             info = AsyncServiceInfo(service_type, name)
             if not info.load_from_cache(zeroconf):
                 await info.async_request(zeroconf, 2000)
-            if self.closed or self.generations.get(name) != generation:
+            if self.closed or self.generations.get(name, (None,))[0] != generation:
                 return
             props = info.decoded_properties
             kiosk_id = props.get('id', '') or ''
@@ -187,14 +197,17 @@ class KioskDiscovery:
                 version = ''
             # A fresh service update replaces stale address/port details.
             if old and old.instance == name and old.address == address and old.admin_port == admin_port and old.admin_tls == (props.get('tls') == '1'):
+                old.last_seen = time.monotonic()
                 old.name = display
                 old.admin_origin = admin_origin
                 old.dns_name = dns_name
                 old.version = version
+                old.is_phone = version == PHONE_VERSION
                 await self.probe(old)
                 return
             peer = Peer(name, kiosk_id, display, address, admin_port, props.get('tls') == '1',
-                        admin_origin=admin_origin, dns_name=dns_name, version=version)
+                        admin_origin=admin_origin, dns_name=dns_name, version=version,
+                        is_phone=version == PHONE_VERSION)
             self.peers[kiosk_id] = peer
             self.bridge._publish_state()
             await self.probe(peer)
@@ -219,6 +232,7 @@ class KioskDiscovery:
             # public and never carries the intercom key or an auth token. Its
             # response is only a discovery hint; calls still need signed tokens.
             data = await self.coordinator.get(self.bridge.session, peer.address, peer.admin_port, peer.admin_tls)
+            peer.last_seen = time.monotonic()
             if not isinstance(data, dict) or data.get('id') != peer.kiosk_id:
                 raise ValueError('identity mismatch')
             endpoint = data.get('endpoint')
@@ -240,6 +254,8 @@ class KioskDiscovery:
                 status = 'dnd'
             else:
                 status = 'ready'
+            if 'version' in data:
+                peer.is_phone = data.get('version') == PHONE_VERSION
             peer.intercom_port = call_port
             peer.status = status
             peer.video = data.get('video') is True
@@ -247,6 +263,7 @@ class KioskDiscovery:
                 peer.name = data['name']
         except ProbeRateLimited:
             # A 429 says the kiosk is reachable; retain its last known state.
+            peer.last_seen = time.monotonic()
             return
         except (ClientError, OSError, ValueError, TypeError, asyncio.TimeoutError):
             peer.status = 'unreachable'
@@ -255,9 +272,26 @@ class KioskDiscovery:
         if not self.closed and self.peers.get(peer.kiosk_id) is peer:
             self.bridge._publish_state()
 
+    def _evict_stale(self, now=None):
+        now = time.monotonic() if now is None else now
+        stale = [key for key, peer in self.peers.items() if now - peer.last_seen > PEER_TTL]
+        for key in stale:
+            peer = self.peers.pop(key)
+            self.generations.pop(peer.instance, None)
+        # Junk advertisements that never became peers must not fill the
+        # generations table forever either.
+        live_instances = {peer.instance for peer in self.peers.values()}
+        for name, (_, seen) in list(self.generations.items()):
+            if name not in live_instances and now - seen > PEER_TTL:
+                self.generations.pop(name, None)
+        if stale:
+            self.bridge._publish_state()
+        return stale
+
     async def _poll(self):
         while True:
             await asyncio.sleep(30)
+            self._evict_stale()
             await asyncio.gather(*(self.probe(peer) for peer in list(self.peers.values())))
 
     def snapshot(self):

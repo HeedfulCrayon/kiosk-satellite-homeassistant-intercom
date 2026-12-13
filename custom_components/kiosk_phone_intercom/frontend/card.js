@@ -380,13 +380,17 @@ class KioskPhoneIntercomCard extends HTMLElement {
       if (starting || this._sendingAnnouncement) this._render();
     };
     this._onBlur = () => { if (this._pttMode()) this._setTalking(false); };
-    // The card DOM is rebuilt on every render, so the live region must be a
-    // persistent sibling or screen readers never see the change.
+    // The card DOM is rebuilt on every render, so the live region is a
+    // persistent sibling appended once here; renders replace only the card
+    // element, never removing/reinserting the region, or screen readers
+    // may miss the change.
+    this._card = null;
     this._liveRegion = document.createElement('div');
     this._liveRegion.className = 'intercom-live-region';
     this._liveRegion.setAttribute('aria-live', 'polite');
     this._liveRegion.setAttribute('aria-atomic', 'true');
     this._liveRegion.style.cssText = 'position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap';
+    this.shadowRoot.append(this._liveRegion);
     this._onVisibility = () => {
       if (document.hidden) {
         this._videoDial = null;
@@ -648,7 +652,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
       const announce = document.createElement('button'); announce.className = 'announce-all';
       const bullhorn = document.createElement('ha-icon'); bullhorn.setAttribute('icon', 'mdi:bullhorn'); bullhorn.setAttribute('aria-hidden', 'true');
       announce.append(bullhorn, this._t('Announce to all'));
-      announce.disabled = starting || !this._kiosks.some(kiosk => kiosk.status === 'ready');
+      announce.disabled = starting || !this._kiosks.some(kiosk => kiosk.announce ?? kiosk.status === 'ready');
       announce.onclick = () => this._startAnnouncement(); buttons.append(announce);
       const replayLoading = !!this._savedReplay?.pending;
       if (!this._startingAnnouncement && this._audibleAnnouncements && !playbackUnavailable && !this._drainingAudio &&
@@ -805,7 +809,9 @@ class KioskPhoneIntercomCard extends HTMLElement {
     const announcement = [this._state === 'idle' ? '' : card.querySelector('.status')?.textContent,
       card.querySelector('.error')?.textContent].filter(Boolean).join(' ');
     this._announce(announcement);
-    this.shadowRoot.replaceChildren(card, this._liveRegion);
+    if (this._card) this._card.replaceWith(card);
+    else this.shadowRoot.insertBefore(card, this._liveRegion);
+    this._card = card;
     if (focus?.announcementId && this._state === 'idle') {
       const buttons = [...card.querySelectorAll('.saved-actions button:not(:disabled)')];
       const matching = buttons.find(b => b.dataset.announcementId === focus.announcementId &&

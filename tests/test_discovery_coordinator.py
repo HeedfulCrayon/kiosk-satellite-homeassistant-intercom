@@ -241,3 +241,94 @@ async def test_evicted_retention_is_bounded_and_expires():
     }
     await discovery._retry_evicted(now)
     assert list(discovery.evicted) == ['later.' + SERVICE]
+
+
+def _evicted_kitchen(monkeypatch, session):
+    """A ready peer evicted for silence, retained for retry."""
+    import time
+    from custom_components.kiosk_phone_intercom import discovery as discovery_module
+    monkeypatch.setattr(discovery_module, 'PROBE_INTERVAL', 0)
+    discovery, peer = phone(IdentityCoordinator(), session, 'correct')
+    discovery.bridge.virtual_id = 'self-phone'
+    discovery.zc = object()
+    peer.instance = 'kitchen._kiosk-satellite._tcp.local.'
+    peer.status = 'ready'
+    now = time.monotonic()
+    peer.last_seen = now - 601
+    assert discovery._evict_stale(now) == ['kitchen']
+    assert discovery.peers == {} and peer.instance in discovery.evicted
+    discovery.bridge._publish_state.reset_mock()
+    return discovery, peer, now
+
+
+async def test_removed_during_retry_resolution_never_republishes_peer(monkeypatch):
+    from zeroconf import ServiceStateChange
+    from custom_components.kiosk_phone_intercom import discovery as discovery_module
+    session = Session([200], identity())
+    discovery, peer, now = _evicted_kitchen(monkeypatch, session)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class GatedInfo:
+        port = 0
+        decoded_properties = {}
+        def __init__(self, service_type, name):
+            assert name == peer.instance
+        def load_from_cache(self, zc):
+            return False
+        async def async_request(self, zc, timeout):
+            started.set()
+            await release.wait()
+            self.port = 2324
+            self.decoded_properties = {'id': 'kitchen', 'name': 'Kitchen', 'port': '2324'}
+            return True
+        def parsed_addresses(self, version):
+            return ['192.168.1.2']
+    monkeypatch.setattr(discovery_module, 'AsyncServiceInfo', GatedInfo)
+
+    retry = asyncio.create_task(discovery._retry_evicted(now + 31))
+    await asyncio.wait_for(started.wait(), 1)
+    # Discovery removes the service while DNS resolution is pending;
+    # releasing the stale result must not bring the peer back.
+    discovery._changed(None, discovery_module.SERVICE, peer.instance,
+                       ServiceStateChange.Removed)
+    release.set()
+    await asyncio.wait_for(retry, 1)
+    assert discovery.peers == {} and discovery.snapshot() == []
+    assert discovery.evicted == {}
+    discovery.bridge._publish_state.assert_not_called()
+
+
+async def test_superseded_during_retry_probe_never_republishes_peer(monkeypatch):
+    from custom_components.kiosk_phone_intercom import discovery as discovery_module
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class GatedSession(Session):
+        @asynccontextmanager
+        async def get(self, url, **kwargs):
+            started.set()
+            await release.wait()
+            async with super().get(url, **kwargs) as response:
+                yield response
+    session = GatedSession([200], identity())
+    discovery, peer, now = _evicted_kitchen(monkeypatch, session)
+
+    class CachedInfo:
+        port = 2324
+        decoded_properties = {'id': 'kitchen', 'name': 'Kitchen', 'port': '2324'}
+        def __init__(self, service_type, name):
+            assert name == peer.instance
+        def load_from_cache(self, zc):
+            return True
+        def parsed_addresses(self, version):
+            return ['192.168.1.2']
+    monkeypatch.setattr(discovery_module, 'AsyncServiceInfo', CachedInfo)
+
+    retry = asyncio.create_task(discovery._retry_evicted(now + 31))
+    await asyncio.wait_for(started.wait(), 1)
+    # A fresh advertisement supersedes the retry while the identity probe
+    # is pending (its own resolve has not inserted a peer yet).
+    discovery.evicted.pop(peer.instance)
+    release.set()
+    await asyncio.wait_for(retry, 1)
+    assert discovery.peers == {} and discovery.snapshot() == []
+    discovery.bridge._publish_state.assert_not_called()

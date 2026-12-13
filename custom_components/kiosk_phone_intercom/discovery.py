@@ -306,9 +306,12 @@ class KioskDiscovery:
         self.evicted[name] = (now + EVICTED_RETRY_INITIAL, EVICTED_RETRY_INITIAL,
                               now + EVICTED_TTL)
 
-    async def _restore_evicted(self, name):
+    async def _restore_evicted(self, name, entry):
         # Re-resolve an evicted name; restore only if identity answers.
-        # Returns (restored, still_advertised).
+        # Returns (restored, still_advertised). The entry object is this
+        # retry's identity: a Removed/Added event (or a fresh eviction)
+        # replaces or clears it, and a superseded retry must never
+        # republish the peer from its stale resolution.
         advertised = False
         try:
             info = AsyncServiceInfo(SERVICE, name)
@@ -317,7 +320,7 @@ class KioskDiscovery:
             elif self.zc:
                 await info.async_request(self.zc, 2000)
                 advertised = bool(info.port or info.decoded_properties)
-            if self.closed:
+            if self.closed or self.evicted.get(name) is not entry:
                 return False, advertised
             peer = self._candidate(info, name)
             if peer is None:
@@ -329,7 +332,12 @@ class KioskDiscovery:
                 return False, advertised
             self.peers[peer.kiosk_id] = peer
             await self.probe(peer, publish=False)
-            if self.closed or self.peers.get(peer.kiosk_id) is not peer:
+            if (self.closed or self.peers.get(peer.kiosk_id) is not peer
+                    or self.evicted.get(name) is not entry):
+                # Superseded while probing: withdraw our unpublished peer
+                # (a fresher resolve inserts its own) instead of publishing.
+                if self.peers.get(peer.kiosk_id) is peer:
+                    self.peers.pop(peer.kiosk_id, None)
                 return False, advertised
             if peer.status == 'unreachable':
                 # Still advertised but identity is down: stay evicted and
@@ -361,8 +369,8 @@ class KioskDiscovery:
             if any(peer.instance == name for peer in self.peers.values()):
                 self.evicted.pop(name, None)
                 return
-            restored, advertised = await self._restore_evicted(name)
-            if self.evicted.get(name) != entry:
+            restored, advertised = await self._restore_evicted(name, entry)
+            if self.evicted.get(name) is not entry:
                 return  # Superseded by a discovery event while retrying.
             if restored:
                 self.evicted.pop(name, None)

@@ -1,6 +1,6 @@
 """Per-phone settings for incoming calls."""
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from homeassistant.exceptions import HomeAssistantError
@@ -19,7 +19,12 @@ def entry(identifier):
 def attach(entity):
     def update(config_entry, *, options):
         config_entry.options = options
-    entity.hass = SimpleNamespace(data={}, config_entries=SimpleNamespace(async_update_entry=update))
+    entity.hass = SimpleNamespace(
+        data={}, config_entries=SimpleNamespace(async_update_entry=update),
+        auth=SimpleNamespace(async_get_user=AsyncMock(
+            return_value=SimpleNamespace(is_active=True, is_admin=True))))
+    entity._context = SimpleNamespace(user_id='admin')
+    entity.entity_id = 'switch.test'
     entity.async_write_ha_state = Mock()
 
 

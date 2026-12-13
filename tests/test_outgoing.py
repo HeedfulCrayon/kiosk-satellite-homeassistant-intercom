@@ -491,6 +491,43 @@ async def test_broadcast_fans_out_to_phone_and_delayed_kiosk_without_displacing_
     assert await asyncio.wait_for(received.get(), 2) == '{"type": "end"}'
 
 
+async def test_broadcast_invites_dnd_phone_but_skips_dnd_kiosk(outgoing_env, receiving_phones):
+    bridge, discovery, peer, state, _, _, actions, _ = outgoing_env
+    # The mock kiosk is on Do not disturb and must be skipped; the phone
+    # from this integration is also on Do not disturb but saves the audio.
+    state.update(dnd=True, invite_status='listening')
+    phone, phone_events = await receiving_phones('quiet-phone')
+    phone.do_not_disturb = lambda: True
+    owner = object()
+    await bridge.place_broadcast(owner)
+    await asyncio.sleep(.05)  # Let the skipped kiosk's task finish probing.
+    assert bridge.snapshot()['recipients'] == 1
+    assert peer['invite'] is None and not actions
+    kiosk_peer = discovery.peers['living-room']
+    phone_peer = discovery.peers['quiet-phone']
+    assert (kiosk_peer.status, kiosk_peer.is_phone) == ('dnd', False)
+    assert (phone_peer.status, phone_peer.is_phone) == ('dnd', True)
+    snap = phone.snapshot()
+    assert (snap['state'], snap['kind'], snap['live']) == ('listening', 'broadcast', False)
+
+    pcm = b'\x12\x00\x34\x00'
+    await bridge.set_talk(owner, True, 1)
+    await bridge.send_pcm(owner, base64.b64encode(pcm).decode(), 1)
+    for _ in range(100):
+        if phone.call and phone.call.recorded:
+            break
+        await asyncio.sleep(.001)
+    await bridge.end(owner=owner)
+    await wait_for_state(phone, state='idle')
+    assert len(phone.saved_announcements) == 1
+    assert phone.saved_announcements[0].pcm == pcm
+    assert phone.saved_announcements[0].audible is False
+    heard = []
+    while not phone_events.empty():
+        heard.append(phone_events.get_nowait())
+    assert not [event for event in heard if event.get('type') == 'audio']
+
+
 @pytest.mark.parametrize(('identity', 'result'), [({'tls': True}, 'tls'), ({'dnd': True}, 'dnd'),
     ({'enabled': False}, 'off'), ({'key': 'wrong'}, 'key'), ({}, 'busy')])
 async def test_broadcast_reports_no_listeners_without_inviting_ineligible_peers(outgoing_env, identity, result):

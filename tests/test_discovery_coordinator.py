@@ -120,3 +120,42 @@ async def test_encryption_must_match_each_phone():
     await asyncio.gather(encrypted.probe(secure_peer), plain.probe(plain_peer))
     assert secure_peer.status == 'ready'
     assert plain_peer.status == 'tls'
+
+
+def test_stale_peers_and_junk_generations_are_evicted():
+    import time
+    discovery, peer = phone(IdentityCoordinator(), Session([], identity()), 'correct')
+    now = time.monotonic()
+    peer.last_seen = now - 601
+    discovery.generations[peer.instance] = (1, now - 601)
+    discovery.generations['junk._kiosk-satellite._tcp.local.'] = (2, now - 601)
+    fresh = Peer('fresh', 'office', 'Office', '192.168.1.3', 2324, False)
+    discovery.peers[fresh.kiosk_id] = fresh
+    discovery.generations[fresh.instance] = (3, now - 601)
+    assert discovery._evict_stale(now) == ['kitchen']
+    assert list(discovery.peers) == ['office']
+    # A live peer keeps its generation entry even when it is old.
+    assert list(discovery.generations) == ['fresh']
+
+
+async def test_invalid_service_names_never_enter_generations():
+    from zeroconf import ServiceStateChange
+    discovery, _ = phone(IdentityCoordinator(), Session([], identity()), 'correct')
+    for name in ('junk', 'x' * 300, '._kiosk-satellite._tcp.local.',
+                 'bad' + chr(10) + 'name._kiosk-satellite._tcp.local.', None):
+        discovery._changed(None, '_kiosk-satellite._tcp.local.', name, ServiceStateChange.Added)
+    assert discovery.generations == {} and discovery.tasks == set()
+
+
+@pytest.mark.parametrize(('version', 'is_phone'), [('bridge-0.5', True), ('1.2.3', False), (None, False)])
+async def test_probe_identifies_virtual_phones_by_version(version, is_phone):
+    data = {**identity(), 'dnd': True}
+    if version is not None:
+        data['version'] = version
+    session = Session([200], data)
+    discovery, peer = phone(IdentityCoordinator(), session, 'correct')
+    await discovery.probe(peer)
+    assert peer.status == 'dnd'
+    assert peer.is_phone is is_phone
+    # Roster display stays 'dnd' either way.
+    assert discovery.snapshot()[0]['status'] == 'dnd'

@@ -582,8 +582,7 @@ class Bridge:
             # audio for later playback, so it stays invited.
             if (not active() or not session or discovery.closed
                     or discovery.peers.get(peer.kiosk_id) is not peer
-                    or not (peer.status == 'ready'
-                            or (peer.status == 'dnd' and peer.is_phone))):
+                    or not peer.can_receive_announcement):
                 return
             b.eligible = True
             endpoint = peer.address, peer.intercom_port

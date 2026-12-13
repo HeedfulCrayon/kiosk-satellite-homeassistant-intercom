@@ -8,12 +8,14 @@ import re
 import secrets
 import time
 from dataclasses import dataclass, field
+from hashlib import sha256
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, TraceConfig, WSMsgType, web
 from .auth import TokenVerifier, fingerprint, issue
 
 _LOGGER = logging.getLogger(__name__)
 MAX_PCM = 8192
+MAX_VIDEO = 256 * 1024
 MAX_KIOSK_JSON = 16384
 MAX_ANNOUNCEMENT_PCM = 16000 * 2 * 120
 MAX_SAVED_ANNOUNCEMENTS = 5
@@ -35,6 +37,70 @@ async def read_kiosk_json(response):
         if len(body) > MAX_KIOSK_JSON:
             raise ValueError('Kiosk response too large')
     return json.loads(body)
+
+
+class VideoBudget:
+    """Limit sustained compressed video to 1 MiB/s with a 1 MiB burst."""
+    def __init__(self):
+        self.tokens = 1048576.0
+        self.last = time.monotonic()
+
+    def allow(self, size):
+        now = time.monotonic()
+        self.tokens = min(1048576.0, self.tokens + (now - self.last) * 1048576)
+        self.last = now
+        if size > self.tokens:
+            return False
+        self.tokens -= size
+        return True
+
+
+def valid_video_frame(frame):
+    """Check the kiosk envelope without decoding or retaining video."""
+    if not 12 < len(frame) <= MAX_VIDEO:
+        return False
+    width = int.from_bytes(frame[1:3], 'big')
+    height = int.from_bytes(frame[3:5], 'big')
+    return (0 < width <= 1920 and 0 < height <= 1920 and width * height <= 1920 * 1080
+            and (frame[9:12] == b'\x00\x00\x01'
+                 or (len(frame) > 13 and frame[9:13] == b'\x00\x00\x00\x01')))
+
+
+@dataclass
+class VideoRelay:
+    queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=24))
+    wake: asyncio.Event = field(default_factory=asyncio.Event)
+    in_budget: VideoBudget = field(default_factory=VideoBudget)
+    out_budget: VideoBudget = field(default_factory=VideoBudget)
+    sent: int = 0
+    acked: int = 0
+    published: int = 0
+    consumed: int = 0
+    received: int = 0
+    ack_sent: int = 0
+    camera_epoch: int = 0
+    key_pending: bool = False
+    in_key: bool = True
+    out_key: bool = True
+    closing: bool = False
+    ticket_digest: str | None = None
+    ticket_expires: float = 0
+    ticket_subscription: object = None
+    browser_socket: object = None
+    browser_claimed: bool = False
+    browser_ready: bool = False
+    browser_camera_tokens: float = 12
+    browser_camera_time: float = field(default_factory=time.monotonic)
+    browser_queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=6))
+    browser_key_pending: bool = False
+    browser_key_time: float = 0
+    browser_key_timer: object = None
+    browser_wake: asyncio.Event = field(default_factory=asyncio.Event)
+    last_key_request: float = 0
+    key_timer: object = None
+    control_tokens: float = 60
+    control_time: float = field(default_factory=time.monotonic)
+    last_peer_key: float = 0
 
 
 class AudioBudget:
@@ -89,6 +155,13 @@ class Call:
     audible: bool = True
     recorded: bytearray = field(default_factory=bytearray)
     broadcast: Broadcast | None = None  # Outgoing fan-out only.
+    video_available: bool = False
+    video_failed: bool = False
+    video_socket: object = None
+    video_stream: int = 0
+    remote_camera: bool = False
+    local_camera: bool = False
+    video_data: VideoRelay | None = None
 
 
 @dataclass
@@ -134,6 +207,7 @@ class Bridge:
         self.discovery = None
         self.last_reason = ''
         self.broadcast_tasks = set()
+        self.video_generation = 0
 
     def snapshot(self):
         c = self.call
@@ -142,6 +216,12 @@ class Bridge:
                  "audible_announcements": bool(self.play_announcements_live())}
         if c:
             state["kind"] = c.kind
+            if c.video_available or c.video_failed:
+                state['video'] = {'available': c.video_available, 'connected': c.video_socket is not None,
+                                  'remote_camera': c.remote_camera, 'local_camera': c.local_camera,
+                                  'stream': c.video_stream, 'failed': c.video_failed}
+                if c.outgoing:
+                    state['direction'] = 'outgoing'
             if c.broadcast is not None:
                 state.update(direction='outgoing', talk=c.talking, recipients=len(c.broadcast.recipients))
             elif c.kind == "broadcast":
@@ -165,6 +245,7 @@ class Bridge:
         app.router.add_post('/api/intercom/call', self.incoming)
         app.router.add_post('/api/intercom/call/{call_id}', self.signal)
         app.router.add_get('/api/intercom/audio/{call_id}', self.audio)
+        app.router.add_get('/api/intercom/video/{call_id}', self.video)
         return app
 
     async def start(self):
@@ -233,7 +314,7 @@ class Bridge:
             raise web.HTTPForbidden()
         return web.json_response({'id': self.virtual_id, 'name': self.display_name, 'version': 'bridge-0.5',
                                   'enabled': True, 'endpoint': {'port': self.intercom_port, 'tls': self.tls},
-                                  'key': fingerprint(self.key), 'dnd': self.do_not_disturb(), 'video': False})
+                                  'key': fingerprint(self.key), 'dnd': self.do_not_disturb(), 'video': True})
 
     async def incoming(self, request):
         if self.tls and not request.secure:
@@ -269,6 +350,8 @@ class Bridge:
             c = Call(call_id, sender, request.remote, port, name, 'KPI_DECLINE_' + secrets.token_urlsafe(24),
                      state='listening' if listening else 'ringing', kind=kind,
                      audible=bool(self.play_announcements_live()) if listening else True)
+            c.video_available = not listening and isinstance(body.get('video'), dict)
+            c.remote_camera = c.video_available and body['video'].get('camera') is True
             c.incoming_budget = AudioBudget()
             c.outgoing_budget = AudioBudget()
             self.call = c
@@ -277,7 +360,7 @@ class Bridge:
             c.timer = asyncio.create_task(self._expire(c, 10 if listening else 35, 'hangup' if listening else 'missed'))
             self._publish_state()
             asyncio.create_task(self._notify_safely(c))
-        return web.json_response({'status': 'listening' if kind == 'broadcast' else 'ringing', 'video': False})
+        return web.json_response({'status': 'listening' if kind == 'broadcast' else 'ringing', 'video': c.video_available})
 
     async def _notify_safely(self, c):
         try:
@@ -333,6 +416,8 @@ class Bridge:
                 c.state = 'connecting'
                 c.timer = asyncio.create_task(self._expire(c, 10, 'hangup'))
                 self._publish_state()
+                if c.video_socket is not None:
+                    self._video_queue(c, {'type': 'key'})
                 asyncio.create_task(self._connect_outgoing(c))
         else:
             self.last_reason = {'decline':'Call declined', 'missed':'No answer',
@@ -355,11 +440,11 @@ class Bridge:
         payload = {'call': c.call_id, 'kind': c.kind,
                    'from': {'id': self.virtual_id, 'name': self.display_name,
                             'address': self.local_ip, 'port': self.intercom_port, 'version': 'bridge-0.5', 'tls': self.tls}}
-        if c.kind == 'broadcast':
+        if c.kind == 'broadcast' or c.video_available:
             payload['video'] = {'camera': False}
         return payload
 
-    async def place_call(self, owner, kiosk_id, *, still_subscribed=None):
+    async def place_call(self, owner, kiosk_id, *, still_subscribed=None, video=False):
         if not self.discovery:
             raise ValueError('Kiosk discovery is unavailable')
         peer = self.discovery.peers.get(kiosk_id)
@@ -377,6 +462,8 @@ class Bridge:
             call_id = secrets.token_urlsafe(18)
             c = Call(call_id, peer.kiosk_id, peer.address, peer.intercom_port, peer.name, '',
                      state='calling', owner=owner, outgoing=True)
+            c.video_available = video is True and peer.video is True
+            c.video_failed = video is True and not c.video_available
             c.incoming_budget = AudioBudget()
             c.outgoing_budget = AudioBudget()
             self.call = c
@@ -401,6 +488,12 @@ class Bridge:
             # A disconnect may have raced the invite; cancel after it was accepted.
             await self._send_signal(c, 'cancel')
             raise ValueError('Call ended before the kiosk responded')
+        if c.video_available and data.get('video') is True:
+            asyncio.create_task(self._connect_video(c))
+        elif c.video_available:
+            c.video_available = False
+            c.video_failed = True
+            self._publish_state()
         if c.state == 'calling':
             c.invite_status = status
             self._publish_state()
@@ -583,6 +676,25 @@ class Bridge:
             f'{"wss" if self.tls else "ws"}://{host}/api/intercom/audio/{call_id}',
             params={'token': token}, max_msg_size=MAX_PCM, heartbeat=20, ssl=False if self.tls else True), 5)
 
+    async def _connect_video(self, c):
+        ws = None
+        if self.call is not c or self.session is None:
+            return
+        try:
+            token = issue(self.key, c.call_id, self.virtual_id, secrets.token_urlsafe(12))
+            ws = await asyncio.wait_for(self.session.ws_connect(
+                f'{"wss" if self.tls else "ws"}://{c.address}:{c.port}/api/intercom/video/{c.call_id}',
+                params={'token': token}, max_msg_size=MAX_VIDEO + 1, heartbeat=20, ssl=False if self.tls else True), 5)
+            if self.call is c:
+                await self._relay_video(c, ws)
+        except (ClientError, OSError, ValueError, asyncio.TimeoutError):
+            if self.call is c:
+                c.video_failed = True
+                self._publish_state()  # Video is optional; never disturb the audio call.
+        finally:
+            if ws is not None:
+                await ws.close()
+
     async def _connect_outgoing(self, c):
         try:
             ws = await self._open_outgoing_audio(c.call_id, f'{c.address}:{c.port}')
@@ -611,6 +723,8 @@ class Bridge:
             c.timer.cancel()
             c.timer = asyncio.create_task(self._expire(c, 10, 'hangup'))
             self._publish_state()
+            if c.video_socket is not None:
+                self._video_queue(c, {'type': 'key'})
         if not await self._send_signal(c, 'answer'):
             await self.end(notify_peer=False, expected=c)
             raise ValueError('The kiosk did not accept the answer')
@@ -658,6 +772,10 @@ class Bridge:
             return
         if self.call_ended and not c.outgoing:
             asyncio.create_task(self._clear_notification_safely(c))
+        if c.video_socket is not None:
+            asyncio.create_task(c.video_socket.close())
+        if c.video_data and c.video_data.browser_socket is not None:
+            asyncio.create_task(c.video_data.browser_socket.close())
         if c.kind == 'broadcast':
             # Announce to all fans one invite out to every kiosk. An HTTP
             # hangup is the signal that ends that whole announcement, so
@@ -694,6 +812,326 @@ class Bridge:
             if self.call is c:
                 self.call = None
                 self._publish_state()
+
+    async def video(self, request):
+        if self.tls and not request.secure:
+            return web.json_response({'status': 'tls'}, status=426)
+        c = self.call
+        if (not self._is_lan(request) or not c or c.outgoing or not c.video_available
+                or c.video_socket is not None or request.remote != c.address
+                or c.call_id != request.match_info['call_id']
+                or not self.verifier.verify(request.query.get('token', ''), c.call_id, c.caller_id)):
+            raise web.HTTPForbidden()
+        ws = web.WebSocketResponse(max_msg_size=MAX_VIDEO + 1, heartbeat=20)
+        await ws.prepare(request)
+        if self.call is not c or c.video_socket is not None:
+            await ws.close()
+            return ws
+        await self._relay_video(c, ws)
+        return ws
+
+    async def _relay_video(self, c, ws):
+        self.video_generation += 1
+        c.video_stream = self.video_generation
+        c.video_socket = ws
+        c.video_failed = False
+        v = c.video_data = VideoRelay()
+        self._publish_state()
+        if c.owner is not None and c.state in ('connecting', 'in_call'):
+            self._video_queue(c, {'type': 'key'})
+        writer = asyncio.create_task(self._video_writer(c, ws, v))
+        try:
+            async for msg in ws:
+                if self.call is not c or c.video_socket is not ws:
+                    break
+                if msg.type == WSMsgType.BINARY:
+                    # ACK discarded frames too. A single cumulative ACK slot
+                    # can't fill up or get stranded behind media/control traffic.
+                    v.received += 1
+                    v.wake.set()
+                    frame = msg.data
+                    valid = v.in_budget.allow(len(frame)) and valid_video_frame(frame)
+                    ready = (c.owner is not None and c.state in ('connecting', 'in_call') and c.remote_camera
+                             and v.browser_ready and v.browser_socket is not None)
+                    if not valid or not ready or v.published - v.consumed >= 6:
+                        v.in_key = True
+                        if ready and v.published - v.consumed < 6:
+                            self._request_video_key(c, v)
+                        continue
+                    if v.in_key and not frame[0] & 1:
+                        self._request_video_key(c, v)
+                        continue
+                    try:
+                        v.browser_queue.put_nowait((v.published + 1).to_bytes(4, 'big') + frame)
+                    except asyncio.QueueFull:
+                        v.in_key = True
+                        self._request_video_key(c, v)
+                        continue
+                    v.browser_wake.set()
+                    v.in_key = False
+                    v.published += 1
+                elif msg.type == WSMsgType.TEXT:
+                    now = time.monotonic()
+                    v.control_tokens = min(60, v.control_tokens + (now - v.control_time) * 30)
+                    v.control_time = now
+                    if v.control_tokens < 1:
+                        break  # Close only video on an abusive peer.
+                    v.control_tokens -= 1
+                    try:
+                        data = json.loads(msg.data)
+                        if isinstance(data, dict) and data.get('type') == 'camera' and type(data.get('on')) is bool:
+                            if c.remote_camera != data['on']:
+                                c.remote_camera = data['on']
+                                if not c.remote_camera:
+                                    v.in_key = True
+                                self._publish_state()
+                        elif isinstance(data, dict) and data.get('type') == 'ack':
+                            n = data.get('n')
+                            if type(n) is int and v.acked < n <= v.sent:
+                                v.acked = n
+                        elif (isinstance(data, dict) and data.get('type') == 'key' and c.owner is not None
+                              and now - v.last_peer_key >= .5):
+                            v.last_peer_key = now
+                            self.publish({'type': 'video_key', 'call_id': c.call_id, 'stream': c.video_stream}, c.owner)
+                    except ValueError:
+                        pass
+        finally:
+            if v.key_timer is not None:
+                v.key_timer.cancel()
+            writer.cancel()
+            await asyncio.gather(writer, return_exceptions=True)
+            if v.browser_socket is not None:
+                asyncio.create_task(v.browser_socket.close())
+            if c.video_socket is ws:
+                c.video_socket = None
+                c.video_data = None
+                c.local_camera = False
+                c.remote_camera = False
+                if self.call is c:
+                    c.video_failed = True
+                if self.call is c:
+                    self._publish_state()
+
+    def _request_video_key(self, c, v):
+        now = time.monotonic()
+        delay = .5 - (now - v.last_key_request)
+        if delay <= 0:
+            v.last_key_request = now
+            self._video_queue(c, {'type': 'key'})
+        elif v.key_timer is None:
+            def retry():
+                v.key_timer = None
+                if (self.call is c and c.video_data is v and v.in_key and v.browser_ready
+                        and v.published - v.consumed < 6):
+                    self._request_video_key(c, v)
+            v.key_timer = asyncio.get_running_loop().call_later(delay, retry)
+
+    def claim_video_ticket(self, ticket):
+        if not re.fullmatch(r'[0-9a-f]{64}', ticket):
+            return None
+        digest = sha256(bytes.fromhex(ticket)).hexdigest()
+        c = self.call
+        v = c.video_data if c else None
+        if (not v or not v.ticket_digest or not secrets.compare_digest(v.ticket_digest, digest)
+                or v.ticket_expires < time.monotonic() or v.browser_claimed
+                or not v.ticket_subscription() or c.owner is None or c.video_socket is None
+                or (c.state != 'in_call' if c.outgoing else c.state not in ('connecting', 'in_call'))):
+            return None
+        v.ticket_digest = None
+        v.browser_claimed = True
+        return c, v
+
+    async def browser_video(self, request, c, v):
+        ws = web.WebSocketResponse(protocols=('kiosk-intercom-video',), max_msg_size=MAX_VIDEO + 1, heartbeat=20)
+        await ws.prepare(request)
+        if (self.call is not c or c.video_data is not v or not v.ticket_subscription()
+                or c.video_socket is None or (c.state != 'in_call' if c.outgoing else c.state not in ('connecting', 'in_call'))):
+            await ws.close()
+            return ws
+        v.browser_socket = ws
+        writer = None
+        try:
+            await asyncio.wait_for(ws.send_json({'type': 'ready'}), 2)
+            v.browser_ready = True
+            self._request_video_key(c, v)
+            writer = asyncio.create_task(self._browser_video_writer(c, v, ws))
+            async for msg in ws:
+                if self.call is not c or c.video_data is not v or not v.ticket_subscription():
+                    break
+                if msg.type == WSMsgType.BINARY:
+                    if not valid_video_frame(msg.data):
+                        break
+                    if not c.local_camera:
+                        continue  # Ignore late media without stopping incoming playback.
+                    if self._send_video_frame(c, v, msg.data):
+                        self._request_browser_key(c, v)
+                elif msg.type == WSMsgType.TEXT:
+                    now = time.monotonic()
+                    v.browser_camera_tokens = min(12, v.browser_camera_tokens + (now - v.browser_camera_time) * 6)
+                    v.browser_camera_time = now
+                    if v.browser_camera_tokens < 1 or len(msg.data) > 64:
+                        break
+                    v.browser_camera_tokens -= 1
+                    camera = json.loads(msg.data)
+                    if not isinstance(camera, dict) or camera.get('type') != 'camera' or type(camera.get('on')) is not bool:
+                        break
+                    # Order camera-off and camera-on with the binary packets on this same socket.
+                    self._set_video_camera(c, v, camera['on'])
+        except (ClientError, OSError, RuntimeError, ValueError, asyncio.TimeoutError):
+            pass
+        finally:
+            v.browser_ready = False
+            v.browser_socket = None
+            if v.browser_key_timer is not None:
+                v.browser_key_timer.cancel()
+            if writer:
+                writer.cancel()
+                await asyncio.gather(writer, return_exceptions=True)
+            if self.call is c and c.video_data is v:
+                c.video_failed = True
+                v.closing = True
+                v.wake.set()
+                self._publish_state()
+        return ws
+
+    async def _browser_video_writer(self, c, v, ws):
+        try:
+            while self.call is c and c.video_data is v and v.browser_socket is ws:
+                await v.browser_wake.wait()
+                if (self.call is not c or c.video_data is not v or v.browser_socket is not ws
+                        or not v.ticket_subscription()):
+                    return
+                if v.browser_key_pending:
+                    v.browser_key_pending = False
+                    await asyncio.wait_for(ws.send_json({'type': 'key'}), 2)
+                if self.call is not c or c.video_data is not v or not v.ticket_subscription():
+                    return
+                try:
+                    frame = v.browser_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    if not v.browser_key_pending:
+                        v.browser_wake.clear()
+                    continue
+                await asyncio.wait_for(ws.send_bytes(frame), 2)
+        except (ClientError, OSError, RuntimeError, asyncio.TimeoutError):
+            await ws.close()
+
+    def _request_browser_key(self, c, v):
+        delay = .5 - (time.monotonic() - v.browser_key_time)
+        if delay <= 0:
+            v.browser_key_time = time.monotonic()
+            v.browser_key_pending = True
+            v.browser_wake.set()
+        elif v.browser_key_timer is None:
+            def retry():
+                v.browser_key_timer = None
+                if self.call is c and c.video_data is v and v.browser_ready and v.out_key:
+                    self._request_browser_key(c, v)
+            v.browser_key_timer = asyncio.get_running_loop().call_later(delay, retry)
+
+    def _send_video_frame(self, c, v, data):
+        if (not v.out_budget.allow(len(data)) or v.sent - v.acked + v.queue.qsize() >= 6
+                or (v.out_key and not data[0] & 1) or not self._video_queue(c, (v.camera_epoch, data))):
+            v.out_key = True
+            return True
+        v.out_key = False
+        return False
+
+    def _video_queue(self, c, item):
+        v = c.video_data
+        if v is None or v.closing:
+            return False
+        if isinstance(item, dict) and item['type'] == 'key':
+            v.key_pending = True
+            v.wake.set()
+            return True
+        try:
+            v.queue.put_nowait(item)
+            v.wake.set()
+            return True
+        except asyncio.QueueFull:
+            return False
+
+    async def _video_writer(self, c, ws, v):
+        try:
+            while self.call is c and c.video_socket is ws:
+                await v.wake.wait()
+                if self.call is not c or c.video_socket is not ws:
+                    return
+                if v.closing:
+                    break
+                if v.received > v.ack_sent:
+                    v.ack_sent = v.received
+                    await asyncio.wait_for(ws.send_json({'type': 'ack', 'n': v.ack_sent}), 2)
+                if v.key_pending and not v.closing and self.call is c and c.video_socket is ws:
+                    v.key_pending = False
+                    await asyncio.wait_for(ws.send_json({'type': 'key'}), 2)
+                if self.call is not c or c.video_socket is not ws or v.closing:
+                    continue
+                try:
+                    item = v.queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    if v.received == v.ack_sent and not v.key_pending:
+                        v.wake.clear()
+                    continue
+                if isinstance(item, tuple):
+                    epoch, frame = item
+                    if not c.local_camera or epoch != v.camera_epoch:
+                        continue
+                    v.sent += 1
+                    await asyncio.wait_for(ws.send_bytes(frame), 2)
+                else:
+                    await asyncio.wait_for(ws.send_json(item), 2)
+            else:
+                return
+        except (ClientError, asyncio.TimeoutError, ConnectionError, OSError, RuntimeError):
+            pass
+        await ws.close()
+
+    async def video_command(self, owner, call_id, stream, action, *, on=None, n=None, ticket_digest=None, still_subscribed=None):
+        c = self._call_for_action(call_id)
+        if (not c or c.kind != 'call' or c.owner is not owner
+                or (c.state != 'in_call' if c.outgoing else c.state not in ('connecting', 'in_call'))
+                or c.video_socket is None or type(stream) is not int or stream != c.video_stream):
+            raise ValueError('No active video for this connection')
+        v = c.video_data
+        if v is None or v.closing:
+            raise ValueError('Video link is closing')
+        if action == 'open':
+            if (v.browser_claimed or still_subscribed is None or not still_subscribed()
+                    or not isinstance(ticket_digest, str) or not re.fullmatch(r'[0-9a-f]{64}', ticket_digest)):
+                raise ValueError('Video connection unavailable')
+            # HA may log both the request and its response under DEBUG. Only
+            # store the hash here; the random preimage is sent once on upgrade.
+            v.ticket_digest = ticket_digest
+            v.ticket_expires = time.monotonic() + 15
+            v.ticket_subscription = still_subscribed
+        elif action == 'ack':
+            if type(n) is not int or n <= v.consumed or n > v.published:
+                raise ValueError('Invalid video acknowledgement')
+            v.consumed = n
+            if v.in_key:
+                self._request_video_key(c, v)
+        elif action == 'key':
+            self._request_video_key(c, v)
+        elif action == 'camera' and type(on) is bool:
+            self._set_video_camera(c, v, on)
+        else:
+            raise ValueError('Invalid video action')
+
+    def _set_video_camera(self, c, v, on):
+        if c.local_camera == on:
+            return
+        c.local_camera = on
+        v.camera_epoch += 1
+        v.out_key = True
+        if not self._video_queue(c, {'type': 'camera', 'on': on}):
+            # A lost camera-off would leave a stale picture on the kiosk.
+            # Close just the video link rather than claiming it was sent.
+            v.closing = True
+            v.wake.set()
+            raise ValueError('Video queue full')
+        self._publish_state()
 
     async def audio(self, request):
         if self.tls and not request.secure:

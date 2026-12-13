@@ -32,9 +32,9 @@ const {JSDOM} = require('jsdom');
   w.eval(fs.readFileSync('custom_components/kiosk_phone_intercom/frontend/management.js', 'utf8'));
   const pickerEntry = w.customCards.find(item => item.type === 'kiosk-phone-intercom-card');
   w.document.documentElement.lang = 'fr-CA';
-  assert.equal(pickerEntry.description, 'Appel audio depuis un kiosque, au premier plan');
+  assert.equal(pickerEntry.description, 'Appels interphone avec des kiosques, au premier plan');
   w.document.documentElement.lang = 'de';
-  assert.equal(pickerEntry.description, 'Foreground audio call from a kiosk');
+  assert.equal(pickerEntry.description, 'Foreground intercom calls to and from kiosks');
   let onEvent;
   let panelState = 'idle';
   const hass = {language:'fr-CA', connection:{subscribeMessage:async cb => {onEvent = cb; return () => {}; }},
@@ -58,6 +58,12 @@ const {JSDOM} = require('jsdom');
   onEvent({type:'state', state:'ringing', caller:'Cuisine', call_id:'1'});
   assert.match(card.shadowRoot.textContent, /Cuisine vous appelle/);
   assert.deepEqual([...card.shadowRoot.querySelectorAll('.buttons button')].map(b=>b.textContent), ['Répondre','Refuser']);
+  onEvent({type:'state', state:'ringing', caller:'Cuisine', call_id:'video',
+    video:{available:true,remote_camera:true,stream:0}});
+  assert.equal(card.shadowRoot.querySelector('.call-label').textContent, 'Appel vidéo entrant');
+  onEvent({type:'state', state:'connecting', caller:'Cuisine', call_id:'video', owner:true,
+    video:{available:true,remote_camera:true,stream:0}});
+  assert.match(card.shadowRoot.textContent, /La vidéo n’est pas disponible ici/);
   onEvent({type:'state', state:'idle', reason:'Call declined'});
   assert.match(card.shadowRoot.textContent, /Appel refusé/);
   const cardText = selector => card.shadowRoot.querySelector(selector).textContent;

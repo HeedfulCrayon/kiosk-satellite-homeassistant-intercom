@@ -100,6 +100,7 @@ class Peer:
     admin_origin: str = ''
     dns_name: str = ''
     version: str = ''
+    video: bool = False
 
     def management_origin(self):
         if self.admin_origin:
@@ -241,6 +242,7 @@ class KioskDiscovery:
                 status = 'ready'
             peer.intercom_port = call_port
             peer.status = status
+            peer.video = data.get('video') is True
             if isinstance(data.get('name'), str) and 0 < len(data['name']) <= 128:
                 peer.name = data['name']
         except ProbeRateLimited:
@@ -249,6 +251,7 @@ class KioskDiscovery:
         except (ClientError, OSError, ValueError, TypeError, asyncio.TimeoutError):
             peer.status = 'unreachable'
             peer.intercom_port = 0
+            peer.video = False
         if not self.closed and self.peers.get(peer.kiosk_id) is peer:
             self.bridge._publish_state()
 
@@ -258,7 +261,7 @@ class KioskDiscovery:
             await asyncio.gather(*(self.probe(peer) for peer in list(self.peers.values())))
 
     def snapshot(self):
-        return [{'id': p.kiosk_id, 'name': p.name, 'status': p.status}
+        return [{'id': p.kiosk_id, 'name': p.name, 'status': p.status, 'video': p.video}
                 for p in sorted(self.peers.values(), key=lambda p: p.name.casefold())]
 
     def management_snapshot(self):

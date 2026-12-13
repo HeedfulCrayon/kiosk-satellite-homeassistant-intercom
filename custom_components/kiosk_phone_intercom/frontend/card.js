@@ -4,10 +4,352 @@ const MAX_AUDIO_QUEUED = 6;
 const PLAYBACK_AHEAD_SECONDS = 0.18;
 const MAX_PLAYBACK_AHEAD_SECONDS = 0.75;
 const ANNOUNCEMENT_ENDED = 'Announcement ended';
+const MAX_VIDEO_BYTES = 256 * 1024;
+const VIDEO_HEADER_BYTES = 9;
+const VIDEO_SEQUENCE_BYTES = 4;
+const VIDEO_FPS = 15;
+const MAX_ENCODER_QUEUE = 4;
+const MAX_VIDEO_BUFFERED = MAX_VIDEO_BYTES * 2;
 const KIOSK_STATUS_LABELS = {
   ready:'Ready', checking:'Checking\u2026', off:'Intercom off', key:'Different intercom key',
   tls:'Encryption mismatch', dnd:'Do not disturb', unreachable:'Unreachable',
 };
+
+// Optional video must never rebuild the audio controls or interrupt held PTT.
+class IntercomVideo {
+  constructor(card) {
+    this.card = card;
+    this.remote = document.createElement('canvas');
+    this.remote.className = 'intercom-remote';
+    this.remote.setAttribute('role', 'img');
+    this.remote.hidden = true;
+    this.preview = document.createElement('video');
+    this.preview.className = 'intercom-self';
+    this.preview.muted = true;
+    this.preview.autoplay = true;
+    this.preview.playsInline = true;
+    this.preview.hidden = true;
+  }
+
+  canReceive() {
+    return window.isSecureContext && !!window.crypto?.subtle &&
+      typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function';
+  }
+
+  canSend() {
+    return window.isSecureContext && !!window.crypto?.subtle && typeof navigator.mediaDevices?.getUserMedia === 'function' &&
+      typeof VideoEncoder === 'function' && typeof VideoFrame === 'function';
+  }
+
+  sync(call, state, direction, owner, video) {
+    const accepted = state === 'in_call' || (state === 'connecting' && direction !== 'outgoing');
+    const active = owner && accepted && video?.available && video.connected && !video.failed && video.stream > 0;
+    if (this.session && (!active || this.session.call !== call || this.session.stream !== video.stream)) this.close();
+    if (active) {
+      if (!this.session) {
+        this.session = {call, stream:video.stream, lastKeyRequest:-Infinity, lastFrame:0};
+        if (this.canReceive() || this.canSend()) this.openMedia(this.session);
+      }
+      const s = this.session;
+      if (!video.remote_camera) this.resetDecoder(s);
+      s.remoteCamera = video.remote_camera;
+    }
+    this.paint();
+  }
+
+  mount(panel) {
+    this.panel = panel;
+    panel.append(this.remote, this.preview);
+    this.notice = document.createElement('p');
+    this.notice.setAttribute('role', 'status');
+    panel.append(this.notice);
+    this.cameraButton = document.createElement('button');
+    this.cameraButton.className = 'intercom-camera';
+    this.cameraButton.type = 'button';
+    this.cameraButton.onclick = () => {
+      const s = this.session;
+      if (s?.capture) this.stopCamera(s, true);
+      else this.startCamera();
+    };
+    panel.append(this.cameraButton);
+    this.paint();
+  }
+
+  paint() {
+    if (!this.panel) return;
+    const {card, session} = this;
+    const link = card._videoState;
+    const active = card._videoOwner && (link?.available || link?.failed);
+    this.panel.hidden = !active;
+    this.remote.setAttribute('aria-label', card._t('Video from {caller}', {caller:card._caller || card._t('Kiosk')}));
+    this.preview.setAttribute('aria-label', card._t('Your camera preview'));
+    this.cameraButton.hidden = card._state !== 'in_call' || !session?.ready || !this.canSend();
+    const cameraLabel = card._t(session?.capture ? 'Turn camera off' : 'Turn camera on');
+    if (this.cameraButton.textContent !== cameraLabel) this.cameraButton.textContent = cameraLabel;
+    this.cameraButton.setAttribute('aria-pressed', String(!!session?.capture));
+    const disconnected = link?.failed || session?.failed || (!link?.connected && link?.stream > 0);
+    const status = !active || card._state === 'calling' ? ''
+      : !this.canReceive() ? 'Video is not supported here. You can still talk.'
+      : disconnected ? 'Video connection lost. You can still talk.'
+      : !session?.ready ? 'Connecting video\u2026'
+      : session.cameraError ? 'Could not start camera. You can still talk.'
+      : session.remoteCamera && this.remote.hidden ? 'Waiting for kiosk video\u2026' : '';
+    const text = card._t(status);
+    if (this.notice.textContent !== text) this.notice.textContent = text;
+    this.notice.hidden = !text;
+  }
+
+  async command(session, action, fields = {}) {
+    return this.card._hass.callWS({type:'kiosk_phone_intercom/video', ...this.card._target(),
+      call_id:session.call, stream:session.stream, action, ...fields});
+  }
+
+  async openMedia(s) {
+    s.openTimer = setTimeout(() => this.mediaFailed(s), 6500);
+    try {
+      // A JSON debug log only sees the digest, not the one-use media secret.
+      const secret = crypto.getRandomValues(new Uint8Array(32));
+      const hex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2,'0')).join('');
+      const digest = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', secret)));
+      if (this.session !== s || s.failed) return;
+      await this.command(s, 'open', {ticket_digest:digest});
+      if (this.session !== s || s.failed) return;
+      const url = new URL('/api/kiosk_phone_intercom/video', window.location.href);
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = s.media = new WebSocket(url, ['kiosk-intercom-video', hex(secret)]);
+      ws.binaryType = 'arraybuffer';
+      ws.addEventListener('message', ({data}) => {
+        if (this.session !== s || s.media !== ws) return;
+        if (typeof data === 'string') {
+          let type;
+          try { type = JSON.parse(data)?.type; } catch (_) { return; }
+          if (type === 'ready' && !s.ready) {
+            clearTimeout(s.openTimer);
+            s.ready = true;
+            this.paint();
+            this.card._startRequestedVideo();
+          } else if (type === 'key' && s.capture) {
+            s.capture.waitForKey = s.capture.forceKey = true;
+          }
+        } else if (s.ready && data instanceof ArrayBuffer) {
+          this.receive(s, data);
+        }
+      });
+      const failed = () => { if (s.media === ws) this.mediaFailed(s); };
+      ws.addEventListener('error', failed);
+      ws.addEventListener('close', failed);
+    } catch (_) { this.mediaFailed(s); }
+  }
+
+  mediaFailed(s) {
+    if (this.session !== s) return;
+    s.failed = true;
+    this.closeMedia(s);
+    this.stopCamera(s, true);
+    this.resetDecoder(s);
+    this.paint();
+  }
+
+  closeMedia(s) {
+    clearTimeout(s.openTimer);
+    const ws = s.media;
+    s.media = null;
+    s.ready = false;
+    ws?.close();
+  }
+
+  key(session) {
+    const now = performance.now();
+    if (now - session.lastKeyRequest < 750) return;
+    session.lastKeyRequest = now;
+    this.command(session, 'key').catch(() => {});
+  }
+
+  receive(s, packet) {
+    if (packet.byteLength <= VIDEO_SEQUENCE_BYTES + VIDEO_HEADER_BYTES || packet.byteLength > VIDEO_SEQUENCE_BYTES + MAX_VIDEO_BYTES) return;
+    const n = new DataView(packet).getUint32(0);
+    if (n <= s.lastFrame) return;
+    s.lastFrame = n;
+    this.command(s, 'ack', {n}).catch(() => {});
+    if (!s.remoteCamera || !this.canReceive()) return;
+    try {
+      const header = new DataView(packet, VIDEO_SEQUENCE_BYTES, VIDEO_HEADER_BYTES);
+      const width = header.getUint16(1), height = header.getUint16(3);
+      if (!width || !height || width > 1920 || height > 1920 || width * height > 1920 * 1080) return;
+      const key = (header.getUint8(0) & 1) !== 0;
+      const data = new Uint8Array(packet, VIDEO_SEQUENCE_BYTES + VIDEO_HEADER_BYTES);
+      // Annex B key frames carry SPS/PPS. Rotation/profile changes restart decoding.
+      const codec = key && this.codec(data);
+      const format = `${width}x${height}/${codec}`;
+      if (key && !codec) { this.resetDecoder(s); this.key(s); return; }
+      if (key && s.format !== format) this.resetDecoder(s);
+      if (s.decoder?.decodeQueueSize >= 6) this.resetDecoder(s);
+      if (!s.decoder) {
+        if (!key) { this.key(s); return; }
+        const decoder = new VideoDecoder({
+          output: image => {
+            try {
+              if (this.session !== s || s.decoder !== decoder || !s.remoteCamera) return;
+              if (this.remote.width !== width) this.remote.width = width;
+              if (this.remote.height !== height) this.remote.height = height;
+              this.remote.getContext('2d').drawImage(image, 0, 0, width, height);
+              if (this.remote.hidden) { this.remote.hidden = false; this.paint(); }
+            } finally { image.close(); }
+          },
+          error: () => {
+            if (this.session === s && s.decoder === decoder) {
+              this.resetDecoder(s); this.key(s); this.paint();
+            }
+          },
+        });
+        s.decoder = decoder;
+        s.format = format;
+        decoder.configure({codec, codedWidth:width, codedHeight:height, optimizeForLatency:true});
+      }
+      s.decoder.decode(new EncodedVideoChunk({type:key ? 'key' : 'delta', timestamp:header.getUint32(5) * 1000, data}));
+    } catch (_) { this.resetDecoder(s); this.key(s); this.paint(); }
+  }
+
+  codec(data) {
+    let codec = '', pps = false;
+    for (let i = 0; i + 3 < data.length; i++) {
+      if (data[i] !== 0 || data[i+1] !== 0 || data[i+2] !== 1) continue;
+      const nal = data[i+3] & 31;
+      if (nal === 7 && i + 6 < data.length) {
+        codec = 'avc1.' + Array.from(data.subarray(i + 4, i + 7), byte => byte.toString(16).padStart(2, '0')).join('');
+      } else if (nal === 8) pps = true;
+      if (codec && pps) return codec;
+    }
+    return '';
+  }
+
+  resetDecoder(session) {
+    const decoder = session.decoder;
+    session.decoder = null;
+    session.format = '';
+    if (decoder && decoder.state !== 'closed') decoder.close();
+    if (!this.remote.hidden) this.remote.width = 0;
+    this.remote.hidden = true;
+  }
+
+  requestEncoderKey(event) {
+    const s = this.session;
+    if (s?.call === event.call_id && s.stream === event.stream && s.capture) s.capture.forceKey = true;
+  }
+
+  async startCamera() {
+    const s = this.session;
+    if (this.card._state !== 'in_call' || !s?.ready || s.capture ||
+        !this.canSend() || !this.card.isConnected || document.hidden) return;
+    const capture = {forceKey:true, lastKeyAt:-Infinity, waitForKey:false};
+    s.capture = capture;
+    s.cameraError = false;
+    this.paint();
+    const current = () => this.session === s && s.capture === capture;
+    try {
+      const media = await navigator.mediaDevices.getUserMedia({audio:false, video:{
+        facingMode:'user', width:{ideal:640, max:1280}, height:{ideal:480, max:1280}, frameRate:{ideal:VIDEO_FPS, max:VIDEO_FPS},
+      }});
+      if (!current()) { media.getTracks().forEach(track => track.stop()); return; }
+      capture.media = media;
+      capture.deadline = setTimeout(() => this.cameraFailed(s, capture), 7000);
+      for (const track of media.getTracks()) track.addEventListener('ended', () => this.cameraFailed(s, capture), {once:true});
+      this.preview.srcObject = media;
+      this.preview.hidden = false;
+      await this.preview.play();
+      if (!current()) return;
+      const width = this.preview.videoWidth, height = this.preview.videoHeight;
+      if (!width || !height) throw new Error('No camera picture');
+      const scale = Math.min(1, 640 / Math.max(width, height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(2, Math.floor(width * scale / 2) * 2);
+      canvas.height = Math.max(2, Math.floor(height * scale / 2) * 2);
+      capture.canvas = canvas;
+      capture.context = canvas.getContext('2d');
+      const config = {codec:'avc1.42001f', width:canvas.width, height:canvas.height,
+        bitrate:600000, framerate:VIDEO_FPS, latencyMode:'realtime', avc:{format:'annexb'}};
+      if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error('No H.264 encoder');
+      if (!current()) return;
+      capture.encoder = new VideoEncoder({
+        output: chunk => this.sendChunk(s, capture, chunk),
+        error: () => this.cameraFailed(s, capture),
+      });
+      capture.encoder.configure(config);
+      s.media.send(JSON.stringify({type:'camera',on:true}));
+      capture.sentCameraOn = true;
+      clearTimeout(capture.deadline);
+      capture.timer = setInterval(() => this.encode(s, capture), 1000 / VIDEO_FPS);
+      this.encode(s, capture);
+    } catch (_) { this.cameraFailed(s, capture); }
+  }
+
+  encode(s, capture) {
+    if (this.session !== s || s.capture !== capture || document.hidden ||
+        capture.encoder.encodeQueueSize >= MAX_ENCODER_QUEUE || s.media?.bufferedAmount >= MAX_VIDEO_BUFFERED) return;
+    const now = performance.now();
+    const keyFrame = capture.forceKey || now - capture.lastKeyAt >= 2000;
+    const {canvas, context} = capture;
+    try {
+      context.drawImage(this.preview, 0, 0, canvas.width, canvas.height);
+      const frame = new VideoFrame(canvas, {timestamp:Math.round(now * 1000)});
+      capture.forceKey = false;
+      if (keyFrame) capture.lastKeyAt = now;
+      try { capture.encoder.encode(frame, {keyFrame}); }
+      finally { frame.close(); }
+    } catch (_) { this.cameraFailed(s, capture); }
+  }
+
+  sendChunk(s, capture, chunk) {
+    if (this.session !== s || s.capture !== capture || s.media?.readyState !== WebSocket.OPEN || document.hidden) return;
+    const key = chunk.type === 'key';
+    if (s.media.bufferedAmount + chunk.byteLength + VIDEO_HEADER_BYTES > MAX_VIDEO_BUFFERED ||
+        chunk.byteLength + VIDEO_HEADER_BYTES > MAX_VIDEO_BYTES) {
+      capture.waitForKey = capture.forceKey = true;
+      return;
+    }
+    if (capture.waitForKey && !key) return;
+    capture.waitForKey = false;
+    const bytes = new Uint8Array(chunk.byteLength + VIDEO_HEADER_BYTES);
+    const header = new DataView(bytes.buffer);
+    header.setUint8(0, key ? 1 : 0);
+    header.setUint16(1, capture.canvas.width);
+    header.setUint16(3, capture.canvas.height);
+    header.setUint32(5, Math.floor(chunk.timestamp / 1000));
+    chunk.copyTo(bytes.subarray(VIDEO_HEADER_BYTES));
+    try { s.media.send(bytes); }
+    catch (_) { this.mediaFailed(s); }
+  }
+
+  cameraFailed(s, capture) {
+    if (this.session !== s || s.capture !== capture) return;
+    s.cameraError = true;
+    this.stopCamera(s, true);
+  }
+
+  stopCamera(s, notify) {
+    const capture = s.capture;
+    if (!capture) return;
+    s.capture = null;
+    clearInterval(capture.timer);
+    clearTimeout(capture.deadline);
+    if (capture.encoder && capture.encoder.state !== 'closed') capture.encoder.close();
+    capture.media?.getTracks().forEach(track => track.stop());
+    this.preview.srcObject = null;
+    this.preview.hidden = true;
+    if (notify && capture.sentCameraOn && s.media?.readyState === WebSocket.OPEN) {
+      try { s.media.send(JSON.stringify({type:'camera',on:false})); }
+      catch (_) { this.mediaFailed(s); }
+    }
+    this.paint();
+  }
+
+  close() {
+    const s = this.session;
+    this.session = null;
+    if (s) { this.closeMedia(s); this.stopCamera(s, false); this.resetDecoder(s); }
+    this.paint();
+  }
+}
 
 class KioskPhoneIntercomCard extends HTMLElement {
   constructor() {
@@ -24,7 +366,11 @@ class KioskPhoneIntercomCard extends HTMLElement {
     this._audibleAnnouncements = false;
     this._sendingAnnouncement = false; this._announcementOwner = false; this._startingAnnouncement = null;
     this._announcementHold = null; this._announcementRecipients = 0;
+    this._video = new IntercomVideo(this);
+    this._videoState = null; this._videoOwner = false; this._videoDial = null;
+    this._closedVideoCall = '';
     this._onTransportDisconnect = () => {
+      this._clearVideo();
       const starting = this._startingAnnouncement;
       this._startingAnnouncement = null;
       if (this._sendingAnnouncement) {
@@ -35,6 +381,10 @@ class KioskPhoneIntercomCard extends HTMLElement {
     };
     this._onBlur = () => { if (this._pttMode()) this._setTalking(false); };
     this._onVisibility = () => {
+      if (document.hidden) {
+        this._videoDial = null;
+        if (this._video.session) this._video.stopCamera(this._video.session, true);
+      }
       if (!document.hidden && this._state === 'listening') this._ensurePlayback(true);
       // Hiding a conversation hangs up. An announcement only drops its microphone.
       if (document.hidden && this._sendingAnnouncement) { this._setTalking(false); return; }
@@ -105,6 +455,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
   }
   connectedCallback() { document.addEventListener('visibilitychange', this._onVisibility); window.addEventListener('blur', this._onBlur); this._subscribe(); }
   disconnectedCallback() {
+    this._clearVideo();
     document.removeEventListener('visibilitychange', this._onVisibility);
     window.removeEventListener('blur', this._onBlur);
     this._subscriptionConnection?.removeEventListener?.('disconnected', this._onTransportDisconnect);
@@ -133,6 +484,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
   }
   _event(e) {
     if (e.type === 'audio') { if (!this._sendingAnnouncement && this._live !== false) this._play(e.pcm); return; }
+    if (e.type === 'video_key') { this._video.requestEncoderKey(e); return; }
     if (e.type === 'state') {
       const previous = this._state, previousCaller = this._caller, previousCall = this._callId;
       const previousInviteStatus = this._inviteStatus, previousKind = this._kind;
@@ -143,6 +495,16 @@ class KioskPhoneIntercomCard extends HTMLElement {
           e.state !== 'in_call' || !(e.recipients > 0) || e.call_id !== previousCall)) this._setTalking(false);
 
       this._state = e.state; this._caller = e.caller; this._callId = e.call_id || '';
+      if (this._callId !== this._closedVideoCall) this._closedVideoCall = '';
+      this._videoState = e.kind !== 'broadcast' && this._callId && !this._closedVideoCall ? e.video : null;
+      this._videoOwner = e.owner === true;
+      this._video.sync(this._callId, this._state, e.direction, this._videoOwner, this._videoState);
+      const videoDial = this._videoDial;
+      if (videoDial && e.kind !== 'broadcast' && this._videoOwner && this._callId &&
+          (!videoDial.call || videoDial.call === this._callId)) {
+        videoDial.call = this._callId;
+        this._startRequestedVideo();
+      } else if (videoDial && (e.state !== 'idle' || videoDial.call)) this._videoDial = null;
       if (previousCall !== this._callId) this._dismissedAnnouncement = null;
       this._inviteStatus = e.invite_status || '';
       this._kind = e.kind || 'call'; this._callerId = e.caller_id || '';
@@ -185,6 +547,18 @@ class KioskPhoneIntercomCard extends HTMLElement {
       if (this._state === 'listening' && this._live !== false) this._ensurePlayback();
     }
   }
+  _startRequestedVideo() {
+    if (this._videoDial?.call !== this._callId || this._state !== 'in_call' || !this._video.session?.ready) return;
+    this._videoDial = null;
+    this._video.startCamera();
+  }
+  _clearVideo() {
+    this._closedVideoCall = this._callId;
+    this._videoDial = null;
+    this._videoState = null;
+    this._videoOwner = false;
+    this._video.close();
+  }
   _render(focus = this.shadowRoot.activeElement?.dataset) {
     if (this._savedReplay) this._savedReplay.button = null;
     const card = document.createElement('ha-card');
@@ -213,6 +587,14 @@ class KioskPhoneIntercomCard extends HTMLElement {
       .call-focus .call-reminder{flex:1 0 100%;margin:0 0 6px;color:var(--secondary-text-color);font-size:.85em}
       .call-focus details,.call-focus .error{margin:16px 20px 0}
       .call-focus .error:empty{display:none}
+      .intercom-video{padding:12px 20px 0}
+      .intercom-video[hidden]{display:none}
+      .intercom-video p{margin:4px 0;color:var(--secondary-text-color)}
+      .intercom-remote{display:block;width:100%;max-height:65vh;object-fit:contain;border-radius:12px;background:#151515}
+      .intercom-remote[hidden]{display:none}
+      .intercom-self{display:block;width:28%;min-width:96px;max-width:180px;margin-top:8px;border-radius:8px;transform:scaleX(-1)}
+      .intercom-self[hidden],.intercom-camera[hidden]{display:none}
+      .roster-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:4px}
     `;
     card.append(callStyles);
     card.querySelector('h2').textContent = this._t('Phone intercom');
@@ -222,6 +604,8 @@ class KioskPhoneIntercomCard extends HTMLElement {
     card.querySelector('.error').textContent = this._errorText(replayError || this._error);
     const box = card.querySelector('.box');
     const buttons = card.querySelector('.buttons');
+    const videoPanel = document.createElement('section'); videoPanel.className = 'intercom-video';
+    box.insertBefore(videoPanel, buttons); this._video.mount(videoPanel);
     if (this._sendingAnnouncement) {
       status.textContent = this._t(this._state === 'in_call' ? 'Announcement connected.'
         : this._state === 'ending' ? 'Ending announcement\u2026' : 'Starting announcement\u2026');
@@ -243,7 +627,8 @@ class KioskPhoneIntercomCard extends HTMLElement {
       const icon = document.createElement('ha-icon'); icon.setAttribute('icon', announcement ? 'mdi:bullhorn' : this._state === 'ringing' ? 'mdi:phone-incoming' : 'mdi:phone');
       const iconWrap = document.createElement('div'); iconWrap.className = 'call-icon'; iconWrap.append(icon);
       const label = document.createElement('div'); label.className = 'call-label';
-      label.textContent = this._t(announcement ? 'Announcement' : this._state === 'ringing' ? 'Incoming call' : 'Connected');
+      label.textContent = this._t(announcement ? 'Announcement' : this._state === 'ringing'
+        ? (this._videoState?.remote_camera ? 'Incoming video call' : 'Incoming call') : 'Connected');
       const caller = document.createElement('h2'); caller.textContent = this._sendingAnnouncement ? this._t('Announce to all') : this._caller || this._t('Kiosk');
       hero.append(iconWrap, label, caller, status);
       heading.replaceWith(hero);
@@ -270,8 +655,14 @@ class KioskPhoneIntercomCard extends HTMLElement {
         const row = document.createElement('div'); row.className = 'kiosk';
         const title = document.createElement('div'); title.textContent = kiosk.name || kiosk.id;
         const status = document.createElement('small'); status.textContent = this._kioskStatus(kiosk.status); title.append(status);
+        const actions = document.createElement('div'); actions.className = 'roster-actions';
         const call = document.createElement('button'); call.textContent = this._t('Call'); call.disabled = starting || kiosk.status !== 'ready';
-        call.onclick = () => this._startCall(kiosk.id); row.append(title,call); roster.append(row);
+        call.onclick = () => this._startCall(kiosk.id); actions.append(call);
+        if (kiosk.status === 'ready' && kiosk.video === true && this._video.canReceive()) {
+          const video = document.createElement('button'); video.textContent = this._t('Video call');
+          video.disabled = starting; video.onclick = () => this._startCall(kiosk.id, true); actions.append(video);
+        }
+        row.append(title,actions); roster.append(row);
       }
       box.insertBefore(roster, card.querySelector('.error'));
       if (this._announcements.length) {
@@ -607,12 +998,17 @@ class KioskPhoneIntercomCard extends HTMLElement {
       if (this._audio === audio) this._capture(e.inputBuffer.getChannelData(0), ctx.sampleRate);
     };
   }
-  async _startCall(kioskId) {
+  async _startCall(kioskId, video = false) {
     this._busy = true; this._error = ''; this._render();
+    const dial = video ? {} : null;
     try {
       await this._prepareAudio('idle');
-      await this._hass.callWS({type:'kiosk_phone_intercom/call', ...this._target(), kiosk_id:kioskId});
-    } catch(e) { this._setError(e); this._closeAudio(); }
+      this._videoDial = dial;
+      await this._hass.callWS({type:'kiosk_phone_intercom/call', ...this._target(), kiosk_id:kioskId, ...(video && {video:true})});
+    } catch(e) {
+      if (this._videoDial === dial) this._videoDial = null;
+      this._setError(e); this._closeAudio();
+    }
     finally { this._busy = false; this._render(); }
   }
   async _startAnnouncement() {
@@ -804,6 +1200,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
   async _hangup() {
     if (this._state === 'listening') this._dismissedAnnouncement = this._callId;
     this._closeAudio();
+    this._clearVideo();
     await this._act('hangup');
     if (this._error) this._dismissedAnnouncement = null;
   }
@@ -848,6 +1245,6 @@ window.customCards.push({
   // Lovelace reads this metadata synchronously, before a card gets hass.
   get description() {
     const language = document.documentElement.lang.toLowerCase().split(/[-_]/)[0];
-    return language === 'fr' ? 'Appel audio depuis un kiosque, au premier plan' : 'Foreground audio call from a kiosk';
+    return language === 'fr' ? 'Appels interphone avec des kiosques, au premier plan' : 'Foreground intercom calls to and from kiosks';
   }
 });

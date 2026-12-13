@@ -31,7 +31,7 @@ async def outgoing_env(monkeypatch):
             state['probe_started'].set()
             await state['probe_gate'].wait()
         return web.json_response({'id':'living-room', 'name':'Living Room', 'enabled':state['enabled'],
-            'key':state['key'], 'dnd':state['dnd'], 'endpoint':{'port':peer['port'], 'tls':state['tls']}})
+            'key':state['key'], 'dnd':state['dnd'], 'video': state.get('video', False), 'endpoint':{'port':peer['port'], 'tls':state['tls']}})
 
     async def invite(request):
         body = await request.json()
@@ -51,7 +51,7 @@ async def outgoing_env(monkeypatch):
             await asyncio.sleep(0.02)
             await response.write(second)
             return response
-        return web.json_response({'status':state.get('invite_status', 'ringing'), 'video':False},
+        return web.json_response({'status':state.get('invite_status', 'ringing'), 'video':state.get('accept_video', False)},
                                  status=state.get('invite_http_status', 200))
 
     async def signal(request):
@@ -71,11 +71,25 @@ async def outgoing_env(monkeypatch):
                 await received.put(msg.data)
         return ws
 
+    async def video(request):
+        if not verifier.verify(request.query.get('token',''), request.match_info['call'], 'phone-test'):
+            raise web.HTTPForbidden()
+        if state.get('fail_video_handshake'):
+            raise web.HTTPServiceUnavailable()
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        peer['video_ws'] = ws
+        async for msg in ws:
+            if msg.type in (WSMsgType.TEXT, WSMsgType.BINARY):
+                await received.put(msg.data)
+        return ws
+
     app = web.Application()
     app.router.add_get('/api/intercom/identity', identity)
     app.router.add_post('/api/intercom/call', invite)
     app.router.add_post('/api/intercom/call/{call}', signal)
     app.router.add_get('/api/intercom/audio/{call}', audio)
+    app.router.add_get('/api/intercom/video/{call}', video)
     runner = web.AppRunner(app); await runner.setup()
     site = web.TCPSite(runner, '127.0.0.1', 0); await site.start()
     peer['port'] = site._server.sockets[0].getsockname()[1]
@@ -95,6 +109,50 @@ async def answer(bridge, call, client, action='answer'):
     signed = issue(KEY,call,'living-room',secrets.token_urlsafe(10))
     return await client.post(f'http://127.0.0.1:{bridge.port}/api/intercom/call/{call}',
                              headers={'Authorization':'Bearer '+signed}, json={'action':action})
+
+
+async def test_outgoing_video_negotiates_and_connects_independently(outgoing_env):
+    bridge, _, peer, state, _, received, *_ = outgoing_env
+    owner = object()
+    state.update(video=True, accept_video=True)
+    await bridge.place_call(owner, 'living-room', video=True)
+    assert peer['invite']['video'] == {'camera': False}
+    async with asyncio.timeout(2):
+        while not bridge.snapshot()['video']['connected']:
+            await asyncio.sleep(.001)
+    assert peer['video_ws'] is not None
+    call = bridge.call
+    assert call.state == 'calling' and call.socket is None
+    with pytest.raises(ValueError):
+        await bridge.video_command(owner, call.call_id, call.video_stream, 'camera', on=True)
+    with pytest.raises(ValueError):
+        await bridge.video_command(owner, call.call_id, call.video_stream, 'open')
+
+
+async def test_outgoing_answer_requests_video_key(outgoing_env):
+    bridge, _, _, state, client, received, *_ = outgoing_env
+    state.update(video=True, accept_video=True)
+    await bridge.place_call(object(), 'living-room', video=True)
+    async with asyncio.timeout(2):
+        while not bridge.snapshot()['video']['connected']:
+            await asyncio.sleep(.001)
+    await answer(bridge, bridge.call.call_id, client)
+    messages = {await asyncio.wait_for(received.get(), 2), await asyncio.wait_for(received.get(), 2)}
+    assert '{"type": "key"}' in messages
+
+
+async def test_outgoing_video_socket_failure_keeps_audio_call(outgoing_env):
+    bridge, _, _, state, client, received, *_ = outgoing_env
+    state.update(video=True, accept_video=True, fail_video_handshake=True)
+    await bridge.place_call(object(), 'living-room', video=True)
+    call = bridge.call
+    async with asyncio.timeout(1):
+        while not bridge.snapshot()['video'].get('failed'):
+            await asyncio.sleep(.001)
+    assert not bridge.snapshot()['video']['connected']
+    assert (await answer(bridge, call.call_id, client)).status == 200
+    assert await asyncio.wait_for(received.get(), 1) == '{"type": "talk", "on": false}'
+    assert bridge.call is call and call.state == 'in_call'
 
 
 @pytest.fixture

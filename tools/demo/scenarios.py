@@ -228,10 +228,105 @@ async def phone_announcement(page, instance, entry, dash, card, mark_audio):
         print('Verified phone announcement: muted at start, live microphone PCM on both receivers, both sessions ended', flush=True)
 
 
+async def video_calls(page, instance, entry, dash, card, mark_audio):
+    peer = instance.video_peer
+    bridge = instance.hass.data['kiosk_phone_intercom']['entries'][entry.entry_id]['bridge']
+    await page.evaluate('''() => {
+      const media = navigator.mediaDevices;
+      const acquire = media.getUserMedia.bind(media);
+      const tracks = [];
+      let requests = 0;
+      media.getUserMedia = async constraints => {
+        if (constraints.video) requests++;
+        const stream = await acquire(constraints);
+        tracks.push(...stream.getVideoTracks());
+        return stream;
+      };
+      window.demoCamera = () => ({requests, live: tracks.filter(t => t.readyState === 'live').length});
+    }''')
+    video_call = card.get_by_role('button', name='Video call', exact=True)
+    remote = card.locator('canvas.intercom-remote')
+    self_view = card.locator('video.intercom-self')
+    binary = {'received': 0, 'sent': 0}
+
+    def watch(socket):
+        if not socket.url.endswith('/api/kiosk_phone_intercom/video'):
+            return
+
+        def count(direction):
+            def frame(data):
+                if isinstance(data, bytes):
+                    binary[direction] += 1
+            return frame
+
+        socket.on('framereceived', count('received'))
+        socket.on('framesent', count('sent'))
+
+    page.on('websocket', watch)
+    await expect(video_call).to_be_enabled()
+    await caption(page, 'Video calls · real Home Assistant card, simulated camera and kiosk', 2)
+    async with peer.ring_phone(bridge) as client:
+        await expect(card.locator('.call-label')).to_have_text('Incoming video call')
+        await expect(remote).to_be_hidden()
+        assert await page.evaluate('demoCamera()') == {'requests': 0, 'live': 0}
+        await caption(page, 'Incoming video call · no picture or phone camera before Answer', 1.7)
+        await card.get_by_role('button', name='Answer', exact=True).click()
+        async with peer.connect_incoming_audio(client):
+            await expect(remote).to_be_visible(timeout=10000)
+            assert await remote.evaluate('''canvas => {
+              const {data} = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+              return canvas.width === 480 && new Set(data).size > 32;
+            }''')
+            assert await page.evaluate('demoCamera()') == {'requests': 0, 'live': 0}
+            assert binary['received'] > 0 and binary['sent'] == 0
+            await expect(card.get_by_role('button', name='Hold to talk', exact=False)).to_be_visible()
+            await caption(page, 'Kiosk picture received · phone camera is still off', 2.2)
+            await card.get_by_role('button', name='Hang up', exact=True).click()
+            await asyncio.wait_for(peer.hung_up.wait(), 5)
+    await expect(video_call).to_be_enabled()
+    await caption(page, 'Start a video call from the phone', 1.5)
+    await video_call.click()
+    await asyncio.wait_for(peer.video_open.wait(), 8)
+    await expect(self_view).to_be_hidden()
+    assert not peer.frames and await page.evaluate('demoCamera()') == {'requests': 0, 'live': 0}
+    await caption(page, 'The phone camera stays off until the kiosk answers', 1.5)
+    await peer.answer_outgoing()
+    async with peer.outgoing_camera():
+        await expect(self_view).to_be_visible(timeout=10000)
+        await expect(remote).to_be_visible(timeout=10000)
+        await peer.verify_phone_frame()
+        assert await page.evaluate('demoCamera()') == {'requests': 1, 'live': 1}
+        assert binary['sent'] > 0
+        await caption(page, 'Two-way video · simulated kiosk decoded the phone picture', 2.1)
+        talk = card.get_by_role('button', name='Hold to talk', exact=False)
+        await expect(talk).to_be_visible()
+        await card.get_by_role('button', name='Turn camera off', exact=True).click()
+        await expect(self_view).to_be_hidden()
+        await expect(remote).to_be_visible()
+        assert await page.evaluate('demoCamera()') == {'requests': 1, 'live': 0}
+        async with asyncio.timeout(4):
+            while peer.camera:
+                await asyncio.sleep(.05)
+        await expect(card.locator('.status')).to_have_text('Call connected.')
+        await talk.hover()
+        await page.mouse.down()
+        try:
+            await asyncio.wait_for(peer.voice_pcm.wait(), 6)
+            await caption(page, 'Phone camera off · kiosk still sends video and receives voice', 1.8)
+        finally:
+            await page.mouse.up()
+    await card.get_by_role('button', name='Hang up', exact=True).click()
+    await asyncio.wait_for(peer.hung_up.wait(), 5)
+    await expect(video_call).to_be_enabled()
+    await caption(page, 'Call ended · back to the Phone Intercom dashboard', 1.6)
+    print('Verified incoming decoded kiosk picture, outgoing decoded phone picture and camera cleanup in Chromium', flush=True)
+
+
 SCENARIOS = {
     'setup': setup_only,
     'announcements': announcements,
     'announcement-controls': announcement_controls,
     'announcement-deletion': announcement_deletion,
     'phone-announcement': phone_announcement,
+    'video-calls': video_calls,
 }

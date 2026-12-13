@@ -244,6 +244,7 @@ async def video_calls(page, instance, entry, dash, card, mark_audio):
       };
       window.demoCamera = () => ({requests, live: tracks.filter(t => t.readyState === 'live').length});
     }''')
+    voice_call = card.get_by_role('button', name='Call', exact=True)
     video_call = card.get_by_role('button', name='Video call', exact=True)
     remote = card.locator('canvas.intercom-remote')
     self_view = card.locator('video.intercom-self')
@@ -263,8 +264,14 @@ async def video_calls(page, instance, entry, dash, card, mark_audio):
         socket.on('framesent', count('sent'))
 
     page.on('websocket', watch)
-    await expect(video_call).to_be_enabled()
-    await caption(page, 'Video calls · real Home Assistant card, simulated camera and kiosk', 2)
+    for button, label, icon in ((voice_call, 'Call', 'mdi:phone'), (video_call, 'Video call', 'mdi:video')):
+        await expect(button).to_be_enabled()
+        await expect(button).to_have_text('')
+        await expect(button).to_have_attribute('title', label)
+        await expect(button.locator(f'ha-icon[icon="{icon}"] svg')).to_be_visible()
+        bounds = await button.bounding_box()
+        assert bounds and bounds['width'] >= 44 and bounds['height'] >= 44
+    await caption(page, 'Handset for voice · camera for video · simulated kiosk', 2.5)
     async with peer.ring_phone(bridge) as client:
         await expect(card.locator('.call-label')).to_have_text('Incoming video call')
         await expect(remote).to_be_hidden()

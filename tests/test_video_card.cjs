@@ -66,7 +66,7 @@ const { JSDOM } = require('jsdom');
   const video = {...{available:true, connected:true, remote_camera:true, local_camera:false}, stream:17};
   const buttons = () => [...card.shadowRoot.querySelectorAll('button')];
   const click = label => {
-    const button = buttons().find(b => b.textContent === label);
+    const button = buttons().find(b => (b.getAttribute('aria-label') || b.textContent) === label);
     assert(button && !button.disabled, `expected enabled ${label}`);
     button.click();
   };
@@ -86,16 +86,31 @@ const { JSDOM } = require('jsdom');
   const kiosks = [{id:'a',name:'Kitchen',status:'ready',video:true}, {id:'b',name:'Bedroom',status:'ready'},
     {id:'c',name:'Garage',status:'dnd',video:true}];
   event({type:'state',state:'idle',kiosks});
-  assert.equal(buttons().filter(b => b.textContent === 'Video call').length, 1);
-  assert.equal(buttons().filter(b => b.textContent === 'Call').length, 3);
+  const roster = [...card.shadowRoot.querySelectorAll('.kiosk')];
+  assert.deepEqual(roster.map(row => [...row.querySelectorAll('button')].map(button => {
+    const label = button.getAttribute('aria-label');
+    const icon = button.querySelector('ha-icon');
+    assert.equal(button.textContent, '', 'roster actions display only icons');
+    assert.equal(button.title, label, 'the tooltip matches the accessible name');
+    assert.equal(icon?.getAttribute('aria-hidden'), 'true');
+    return [label, icon.getAttribute('icon'), button.disabled];
+  })), [
+    [['Call', 'mdi:phone', false], ['Video call', 'mdi:video', false]],
+    [['Call', 'mdi:phone', false]],
+    [['Call', 'mdi:phone', true]],
+  ]);
   const dial = [];
   card._prepareAudio = async () => {};
   const original = card._hass.callWS;
   card._hass.callWS = async msg => { dial.push(msg); return original(msg); };
+  roster[1].querySelector('button').click();
+  await tick();
   click('Video call');
-  await new Promise(resolve => setImmediate(resolve));
-  assert.equal(dial[0].kiosk_id, 'a');
-  assert.equal(dial[0].video, true);
+  await tick();
+  assert.deepEqual(dial.map(msg => [msg.type, msg.kiosk_id, msg.video]), [
+    ['kiosk_phone_intercom/call', 'b', undefined],
+    ['kiosk_phone_intercom/call', 'a', true],
+  ]);
   event({type:'state',state:'idle',kiosks});
   const before = calls.length;
 

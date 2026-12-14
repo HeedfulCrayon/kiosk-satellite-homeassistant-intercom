@@ -24,6 +24,9 @@ BROADCAST_QUEUE_SIZE = 12
 BROADCAST_IO_TIMEOUT = 2
 BROADCAST_DRAIN_TIMEOUT = 2
 AUDIO_IO_TIMEOUT = 2
+VIDEO_RECONNECT_DELAYS = (1, 2, 4, 8, 15)  # Bounded redial backoff, seconds.
+VIDEO_STALL_SECONDS = 5  # No frames with camera on: request key, then reconnect.
+VIDEO_INCOMING_REJOIN_SECONDS = 15  # Wait for upstream caller redial before failing.
 PHONE_VERSION = 'bridge-0.5'  # Virtual phones from this integration advertise this version.
 LAN_NETWORKS = tuple(ipaddress.IPv4Network(cidr) for cidr in
                      ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', '169.254.0.0/16'))
@@ -103,6 +106,8 @@ class VideoRelay:
     control_tokens: float = 60
     control_time: float = field(default_factory=time.monotonic)
     last_peer_key: float = 0
+    last_frame_at: float = field(default_factory=time.monotonic)
+    stall_key_at: float = 0
 
 
 class AudioBudget:
@@ -160,6 +165,8 @@ class Call:
     announcement_started: bool = False  # A listener actually connected.
     video_available: bool = False
     video_failed: bool = False
+    video_reconnecting: bool = False
+    video_frames_seen: bool = False
     video_socket: object = None
     video_stream: int = 0
     remote_camera: bool = False
@@ -228,7 +235,8 @@ class Bridge:
             if c.video_available or c.video_failed:
                 state['video'] = {'available': c.video_available, 'connected': c.video_socket is not None,
                                   'remote_camera': c.remote_camera, 'local_camera': c.local_camera,
-                                  'stream': c.video_stream, 'failed': c.video_failed}
+                                  'stream': c.video_stream, 'failed': c.video_failed,
+                                  'reconnecting': c.video_reconnecting}
                 if c.outgoing:
                     state['direction'] = 'outgoing'
             if c.broadcast is not None:
@@ -350,6 +358,9 @@ class Bridge:
     async def identity(self, request):
         if not self._is_lan(request):
             raise web.HTTPForbidden()
+        # No 'resume'/'reconnects' advertisement: upstream would ping the
+        # audio link and hold the call for an audio-socket resume this
+        # integration does not yet honor. Video recovery is independent.
         return web.json_response({'id': self.virtual_id, 'name': self.display_name, 'version': PHONE_VERSION,
                                   'enabled': True, 'endpoint': {'port': self.intercom_port, 'tls': self.tls},
                                   'key': fingerprint(self.key), 'dnd': self.do_not_disturb(), 'video': True})
@@ -733,23 +744,44 @@ class Bridge:
             params={'token': token}, max_msg_size=MAX_PCM, heartbeat=20, ssl=False if self.tls else True), 5)
 
     async def _connect_video(self, c):
-        ws = None
-        if self.call is not c or self.session is None:
-            return
-        try:
-            token = issue(self.key, c.call_id, self.virtual_id, secrets.token_urlsafe(12))
-            ws = await asyncio.wait_for(self.session.ws_connect(
-                f'{"wss" if self.tls else "ws"}://{c.address}:{c.port}/api/intercom/video/{c.call_id}',
-                params={'token': token}, max_msg_size=MAX_VIDEO + 1, heartbeat=20, ssl=False if self.tls else True), 5)
-            if self.call is c:
-                await self._relay_video(c, ws)
-        except (ClientError, OSError, ValueError, asyncio.TimeoutError):
-            if self.call is c:
+        """Outgoing video link with bounded redial while the call lives.
+
+        Upstream accepts a replacement video socket mid-call and forces a
+        keyframe, so a dropped link is retried with a fresh single-use
+        token instead of failing video for the rest of the call.
+        """
+        attempt = 0
+        while self.call is c and c.video_available and self.session is not None:
+            ws = None
+            relayed = False
+            try:
+                token = issue(self.key, c.call_id, self.virtual_id, secrets.token_urlsafe(12))
+                ws = await asyncio.wait_for(self.session.ws_connect(
+                    f'{"wss" if self.tls else "ws"}://{c.address}:{c.port}/api/intercom/video/{c.call_id}',
+                    params={'token': token}, max_msg_size=MAX_VIDEO + 1, heartbeat=20, ssl=False if self.tls else True), 5)
+                if self.call is c:
+                    relayed = True
+                    await self._relay_video(c, ws)
+            except (ClientError, OSError, ValueError, asyncio.TimeoutError):
+                pass
+            finally:
+                if ws is not None:
+                    await ws.close()
+            if self.call is not c or not c.video_available:
+                return
+            # A relay that delivered frames resets the backoff ladder.
+            if relayed and c.video_data is None and c.video_frames_seen:
+                attempt = 0
+            if attempt >= len(VIDEO_RECONNECT_DELAYS):
+                c.video_reconnecting = False
                 c.video_failed = True
-                self._publish_state()  # Video is optional; never disturb the audio call.
-        finally:
-            if ws is not None:
-                await ws.close()
+                self._publish_state()  # Video is optional; never disturb audio.
+                return
+            c.video_reconnecting = True
+            c.video_failed = False
+            self._publish_state()
+            await asyncio.sleep(VIDEO_RECONNECT_DELAYS[attempt])
+            attempt += 1
 
     async def _connect_outgoing(self, c):
         try:
@@ -894,15 +926,20 @@ class Bridge:
             return web.json_response({'status': 'tls'}, status=426)
         c = self.call
         if (not self._is_lan(request) or not c or c.outgoing or not c.video_available
-                or c.video_socket is not None or request.remote != c.address
+                or request.remote != c.address
                 or c.call_id != request.match_info['call_id']
                 or not self.verifier.verify(request.query.get('token', ''), c.call_id, c.caller_id)):
             raise web.HTTPForbidden()
         ws = web.WebSocketResponse(max_msg_size=MAX_VIDEO + 1, heartbeat=20)
         await ws.prepare(request)
-        if self.call is not c or c.video_socket is not None:
+        if self.call is not c:
             await ws.close()
             return ws
+        # Upstream caller redials video after a drop; like upstream, a
+        # fresh authenticated socket replaces the old one mid-call.
+        old = c.video_socket
+        if old is not None and old is not ws:
+            self._spawn(old.close())
         await self._relay_video(c, ws)
         return ws
 
@@ -912,10 +949,13 @@ class Bridge:
         c.video_socket = ws
         c.video_failed = False
         v = c.video_data = VideoRelay()
+        c.video_reconnecting = False
+        c.video_frames_seen = False
         self._publish_state()
         if c.owner is not None and c.state in ('connecting', 'in_call'):
             self._video_queue(c, {'type': 'key'})
         writer = asyncio.create_task(self._video_writer(c, ws, v))
+        watchdog = asyncio.create_task(self._video_watchdog(c, ws, v))
         try:
             async for msg in ws:
                 if self.call is not c or c.video_socket is not ws:
@@ -924,6 +964,9 @@ class Bridge:
                     # ACK discarded frames too. A single cumulative ACK slot
                     # can't fill up or get stranded behind media/control traffic.
                     v.received += 1
+                    v.last_frame_at = time.monotonic()
+                    v.stall_key_at = 0
+                    c.video_frames_seen = True
                     v.wake.set()
                     frame = msg.data
                     valid = v.in_budget.allow(len(frame)) and valid_video_frame(frame)
@@ -974,8 +1017,9 @@ class Bridge:
         finally:
             if v.key_timer is not None:
                 v.key_timer.cancel()
+            watchdog.cancel()
             writer.cancel()
-            await asyncio.gather(writer, return_exceptions=True)
+            await asyncio.gather(writer, watchdog, return_exceptions=True)
             if v.browser_socket is not None:
                 self._spawn(v.browser_socket.close())
             if c.video_socket is ws:
@@ -983,10 +1027,42 @@ class Bridge:
                 c.video_data = None
                 c.local_camera = False
                 c.remote_camera = False
-                if self.call is c:
-                    c.video_failed = True
+                if self.call is c and c.video_available:
+                    # Not terminal: outgoing redials with backoff, incoming
+                    # waits for the upstream caller's redial.
+                    c.video_reconnecting = True
+                    c.video_failed = False
+                    if not c.outgoing:
+                        self._spawn(self._video_rejoin_timeout(c))
                 if self.call is c:
                     self._publish_state()
+
+    async def _video_watchdog(self, c, ws, v):
+        """Stalled kiosk video: request a keyframe, then reconnect."""
+        try:
+            while self.call is c and c.video_socket is ws:
+                await asyncio.sleep(1)
+                if (self.call is not c or c.video_socket is not ws or not c.remote_camera
+                        or c.owner is None or c.state not in ('connecting', 'in_call')):
+                    continue
+                now = time.monotonic()
+                if now - v.last_frame_at < VIDEO_STALL_SECONDS:
+                    continue
+                if not v.stall_key_at:
+                    v.stall_key_at = now
+                    self._request_video_key(c, v)
+                elif now - v.stall_key_at >= VIDEO_STALL_SECONDS:
+                    await ws.close()  # Relay cleanup starts reconnect.
+                    return
+        except asyncio.CancelledError:
+            pass
+
+    async def _video_rejoin_timeout(self, c):
+        await asyncio.sleep(VIDEO_INCOMING_REJOIN_SECONDS)
+        if self.call is c and c.video_socket is None and c.video_reconnecting:
+            c.video_reconnecting = False
+            c.video_failed = True
+            self._publish_state()
 
     def _request_video_key(self, c, v):
         now = time.monotonic()
@@ -1022,6 +1098,7 @@ class Bridge:
         await ws.prepare(request)
         if (self.call is not c or c.video_data is not v or not v.ticket_subscription()
                 or c.video_socket is None or (c.state != 'in_call' if c.outgoing else c.state not in ('connecting', 'in_call'))):
+            v.browser_claimed = False  # A failed claim must not latch video.
             await ws.close()
             return ws
         v.browser_socket = ws
@@ -1064,9 +1141,20 @@ class Bridge:
                 writer.cancel()
                 await asyncio.gather(writer, return_exceptions=True)
             if self.call is c and c.video_data is v:
-                c.video_failed = True
-                v.closing = True
-                v.wake.set()
+                # Browser drop/tab refresh is recoverable: release the
+                # claim so a fresh ticket can rejoin the same stream.
+                # Kiosk link stays up; camera state resyncs on rejoin.
+                v.browser_claimed = False
+                v.ticket_digest = None
+                v.in_key = True
+                v.consumed = v.published
+                while not v.browser_queue.empty():
+                    v.browser_queue.get_nowait()
+                if c.local_camera:
+                    c.local_camera = False
+                    v.camera_epoch += 1
+                    v.out_key = True
+                    self._video_queue(c, {'type': 'camera', 'on': False})
                 self._publish_state()
         return ws
 

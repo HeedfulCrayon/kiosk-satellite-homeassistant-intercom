@@ -19,6 +19,7 @@
   "Video is not supported here. You can still talk.": "La vidéo n’est pas disponible ici. Vous pouvez quand même parler.",
   "Video connection lost. You can still talk.": "Connexion vidéo perdue. Vous pouvez quand même parler.",
   "Connecting video…": "Connexion vidéo en cours…",
+  "Reconnecting video…": "Reconnexion vidéo en cours…",
   "Waiting for kiosk video…": "En attente de la vidéo du kiosque…",
   "Could not start camera. You can still talk.": "Impossible d’activer la caméra. Vous pouvez quand même parler.",
   "Connected": "Connecté",

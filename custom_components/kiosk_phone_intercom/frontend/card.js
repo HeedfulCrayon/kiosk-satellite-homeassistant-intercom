@@ -29,6 +29,13 @@ class IntercomVideo {
     this.preview.autoplay = true;
     this.preview.playsInline = true;
     this.preview.hidden = true;
+    document.addEventListener('visibilitychange', () => {
+      const s = this.session;
+      if (!document.hidden && s?.reconnecting && !s.media) {
+        clearTimeout(s.retryTimer); s.retryTimer = null;
+        this.openMedia(s);
+      }
+    });
   }
 
   canReceive() {
@@ -43,7 +50,7 @@ class IntercomVideo {
 
   sync(call, state, direction, owner, video) {
     const accepted = state === 'in_call' || (state === 'connecting' && direction !== 'outgoing');
-    const active = owner && accepted && video?.available && video.connected && !video.failed && video.stream > 0;
+    const active = owner && accepted && video?.available && (video.connected || video.reconnecting) && !video.failed && video.stream > 0;
     if (this.session && (!active || this.session.call !== call || this.session.stream !== video.stream)) this.close();
     if (active) {
       if (!this.session) {
@@ -87,10 +94,12 @@ class IntercomVideo {
     const cameraLabel = card._t(session?.capture ? 'Turn camera off' : 'Turn camera on');
     if (this.cameraButton.textContent !== cameraLabel) this.cameraButton.textContent = cameraLabel;
     this.cameraButton.setAttribute('aria-pressed', String(!!session?.capture));
-    const disconnected = link?.failed || session?.failed || (!link?.connected && link?.stream > 0);
+    const disconnected = link?.failed || session?.failed || (!link?.connected && !link?.reconnecting && link?.stream > 0);
+    const reconnecting = !disconnected && (link?.reconnecting || session?.reconnecting);
     const status = !active || card._state === 'calling' ? ''
       : !this.canReceive() ? 'Video is not supported here. You can still talk.'
       : disconnected ? 'Video connection lost. You can still talk.'
+      : reconnecting ? 'Reconnecting video\u2026'
       : !session?.ready ? 'Connecting video\u2026'
       : session.cameraError ? 'Could not start camera. You can still talk.'
       : session.remoteCamera && this.remote.hidden ? 'Waiting for kiosk video\u2026' : '';
@@ -126,8 +135,11 @@ class IntercomVideo {
           if (type === 'ready' && !s.ready) {
             clearTimeout(s.openTimer);
             s.ready = true;
+            s.reconnecting = false;
+            s.attempts = 0;
             this.paint();
             this.card._startRequestedVideo();
+            if (s.wasCapturing) { s.wasCapturing = false; this.startCamera(); }
           } else if (type === 'key' && s.capture) {
             s.capture.waitForKey = s.capture.forceKey = true;
           }
@@ -142,12 +154,28 @@ class IntercomVideo {
   }
 
   mediaFailed(s) {
-    if (this.session !== s) return;
-    s.failed = true;
+    if (this.session !== s || s.retryTimer) return;
+    // A dropped browser socket or tab refresh rejoins with a fresh
+    // one-use ticket; only bounded retries make the failure terminal.
+    s.wasCapturing = !!s.capture;
     this.closeMedia(s);
-    this.stopCamera(s, true);
+    this.stopCamera(s, false);
     this.resetDecoder(s);
+    s.lastFrame = 0;
+    s.attempts = (s.attempts || 0) + 1;
+    if (s.attempts > 6) {
+      s.failed = true;
+      s.reconnecting = false;
+      this.paint();
+      return;
+    }
+    s.reconnecting = true;
     this.paint();
+    const delay = Math.min(8000, 1000 * 2 ** (s.attempts - 1));
+    s.retryTimer = setTimeout(() => {
+      s.retryTimer = null;
+      if (this.session === s) this.openMedia(s);
+    }, delay);
   }
 
   closeMedia(s) {
@@ -168,7 +196,12 @@ class IntercomVideo {
   receive(s, packet) {
     if (packet.byteLength <= VIDEO_SEQUENCE_BYTES + VIDEO_HEADER_BYTES || packet.byteLength > VIDEO_SEQUENCE_BYTES + MAX_VIDEO_BYTES) return;
     const n = new DataView(packet).getUint32(0);
-    if (n <= s.lastFrame) return;
+    if (n <= s.lastFrame) {
+      // A rejoined stream restarts sequencing; reset decoder state.
+      if (n !== 1) return;
+      this.resetDecoder(s);
+      s.lastFrame = 0;
+    }
     s.lastFrame = n;
     this.command(s, 'ack', {n}).catch(() => {});
     if (!s.remoteCamera || !this.canReceive()) return;
@@ -346,7 +379,7 @@ class IntercomVideo {
   close() {
     const s = this.session;
     this.session = null;
-    if (s) { this.closeMedia(s); this.stopCamera(s, false); this.resetDecoder(s); }
+    if (s) { clearTimeout(s.retryTimer); this.closeMedia(s); this.stopCamera(s, false); this.resetDecoder(s); }
     this.paint();
   }
 }

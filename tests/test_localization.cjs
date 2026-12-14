@@ -5,6 +5,7 @@ const {JSDOM} = require('jsdom');
 (async () => {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', {url:'https://ha.example/', runScripts:'outside-only'});
   const w = dom.window;
+  Object.defineProperty(w.document, 'hidden', {value:false, configurable:true});
   w.isSecureContext = true;
   Object.defineProperty(w.navigator, 'mediaDevices', {value:{getUserMedia:async () => ({getTracks:() => []})}});
   const audioNode = () => ({connect() {}, disconnect() {}});

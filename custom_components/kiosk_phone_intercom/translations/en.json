@@ -57,7 +57,7 @@
     },
     "error": {
       "invalid_notify": "Select an enabled Companion app notification entity with an available notification action.",
-      "invalid_key": "Enter the shared key.",
+      "invalid_key": "Enter a shared key of at least 16 characters.",
       "invalid_user": "Choose an active Home Assistant user.",
       "port_in_use": "Another phone is already using this port.",
       "network_unavailable": "No enabled LAN IPv4 network is available. Check Home Assistant network settings and try again.",

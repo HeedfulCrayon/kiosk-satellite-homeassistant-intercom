@@ -5,6 +5,7 @@ from homeassistant.components.text import TextEntity, TextMode
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 
+from .access import async_require_admin
 from .const import DOMAIN
 from .notification_settings import TEXT_SETTINGS, device_info, save_option
 
@@ -33,6 +34,7 @@ class NotificationText(TextEntity):
         return self.entry.options.get(self.key, '')
 
     async def async_set_value(self, value):
+        await async_require_admin(self)
         value = value.strip()
         if self.key == 'notification_vibration' and value and not re.fullmatch(r'\d+(?:\s*,\s*\d+)*', value):
             raise HomeAssistantError('Enter comma-separated non-negative millisecond values',

@@ -15,7 +15,7 @@ def notify_selection():
         yield
 
 
-DATA = {'user_id': 'user', 'key': 'key', 'notify_entity': 'notify.phone',
+DATA = {'user_id': 'user', 'key': 'a-long-enough-shared-key', 'notify_entity': 'notify.phone',
         'port': 8768, 'display_name': 'Second'}
 
 
@@ -93,3 +93,12 @@ async def test_invalid_notify_entity_is_rejected():
     with patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value={'lan': NETWORKS['lan']}), \
          patch('custom_components.kiosk_phone_intercom.config_flow.mobile_notify_target', return_value=None):
         assert (await flow.async_step_user(DATA))['errors']['notify_entity'] == 'invalid_notify'
+
+
+async def test_short_shared_key_is_rejected_and_whitespace_is_stripped():
+    flow = flow_for()
+    with patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value={'lan': NETWORKS['lan']}):
+        assert (await flow.async_step_user({**DATA, 'key': 'short'}))['errors']['key'] == 'invalid_key'
+        assert (await flow.async_step_user({**DATA, 'key': '  too-short  '}))['errors']['key'] == 'invalid_key'
+        created = await flow.async_step_user({**DATA, 'key': '  a-long-enough-shared-key  '})
+        assert created['data']['key'] == 'a-long-enough-shared-key'

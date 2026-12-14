@@ -67,6 +67,18 @@ const { JSDOM } = require('jsdom');
   stoppedContext = false;
   onEvent({type:'state',state:'ringing',caller:'Kitchen',call_id:'call1'});
   assert.match(card.shadowRoot.textContent,/Kitchen is calling/);
+  const liveRegion = card.shadowRoot.querySelector('[aria-live="polite"]');
+  assert(liveRegion, 'card has an aria-live region');
+  const liveRegionRemovals = [];
+  const liveRegionObserver = new w.MutationObserver(records => {
+    for (const record of records) {
+      for (const node of record.removedNodes) {
+        if (node === liveRegion) liveRegionRemovals.push(node);
+      }
+    }
+  });
+  liveRegionObserver.observe(card.shadowRoot, {childList:true});
+  assert.match(liveRegion.textContent, /^Kitchen is calling\./);
   assert.equal(card.shadowRoot.querySelector('.call-hero h2').textContent, 'Kitchen');
   assert.deepEqual([...card.shadowRoot.querySelectorAll('.buttons button')].map(b=>b.textContent), ['Answer','Decline']);
   await card._answer();
@@ -79,6 +91,9 @@ const { JSDOM } = require('jsdom');
   await new Promise(r=>setTimeout(r,0));
   assert.equal(messages.filter(x=>x.type==='kiosk_phone_intercom/audio').length, 0, 'PTT starts muted');
   assert.equal(card.shadowRoot.querySelector('.call-label').textContent, 'Connected');
+  assert.equal(card.shadowRoot.querySelector('[aria-live="polite"]'), liveRegion,
+    'live region node survives re-renders');
+  assert.equal(liveRegion.textContent, 'Call connected.');
   assert.deepEqual([...card.shadowRoot.querySelectorAll('.buttons button')].map(b=>b.textContent), ['Hold to talk','Switch to hands-free','Hang up']);
   assert.match(card.shadowRoot.querySelector('.call-reminder').textContent, /Keep this screen open/);
   const ptt=card.shadowRoot.querySelector('button.ptt');
@@ -121,6 +136,11 @@ const { JSDOM } = require('jsdom');
   assert(stopped && stoppedContext);
   onEvent({type:'state',state:'idle',caller:'',kiosks:[
     {id:'kitchen',name:'Kitchen',status:'ready'}, {id:'office',name:'Office',status:'key'}]});
+  await new Promise(r=>setTimeout(r,0));
+  liveRegionObserver.disconnect();
+  assert.equal(liveRegionRemovals.length, 0,
+    'live region is never removed from the shadow DOM during transitions');
+  assert.equal(card.shadowRoot.querySelector('[aria-live="polite"]'), liveRegion);
   assert.match(card.shadowRoot.textContent,/Kitchen/);
   const rows = card.shadowRoot.querySelectorAll('.kiosk');
   assert.equal(rows.length,2);
@@ -144,7 +164,16 @@ const { JSDOM } = require('jsdom');
 
   const announceButton = () => [...card.shadowRoot.querySelectorAll('.buttons button')].find(b => b.textContent === 'Announce to all');
   assert.ok(announceButton()?.disabled, 'Announce to all is visible but disabled without ready devices');
-  const announcementRoster = {type:'state', state:'idle', kiosks:[{id:'kitchen',name:'Kitchen',status:'ready'}]};
+  // A lone Do-not-disturb kiosk cannot receive an announcement...
+  onEvent({type:'state', state:'idle', kiosks:[{id:'kitchen',name:'Kitchen',status:'dnd',announce:false}]});
+  assert.ok(announceButton()?.disabled, 'Announce to all stays disabled for only a DND kiosk');
+  // ...but a lone Do-not-disturb phone can (it saves the audio), while a
+  // 1:1 call to it stays disabled.
+  onEvent({type:'state', state:'idle', kiosks:[{id:'phone',name:'Bedroom phone',status:'dnd',announce:true}]});
+  assert.equal(announceButton()?.disabled, false, 'Announce to all is enabled for only a DND phone');
+  const dndCall = card.shadowRoot.querySelector('.kiosk button[aria-label="Call"]');
+  assert.ok(dndCall?.disabled, '1:1 call stays disabled for a DND phone');
+  const announcementRoster = {type:'state', state:'idle', kiosks:[{id:'kitchen',name:'Kitchen',status:'ready',announce:true}]};
   const normalCallWS = hass.callWS;
   const outgoingAnnouncement = {type:'state', kind:'broadcast', direction:'outgoing', call_id:'live-out', owner:true, recipients:1};
   const connectedAnnouncement = {...outgoingAnnouncement, state:'in_call'};

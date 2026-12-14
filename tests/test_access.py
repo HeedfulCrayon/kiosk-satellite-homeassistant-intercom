@@ -131,3 +131,18 @@ def test_delete_announcement_routes_to_legacy_dashboard_view_with_same_owner():
     assert owner.results == [(2, None)]
     assert second['bridge'].announcement_pcm('second-recording') is None
     assert first['bridge'].announcement_pcm('first-recording') == b'\x01\x00'
+
+
+async def test_unload_stops_everything_even_when_announcer_fails(env):
+    from custom_components.kiosk_phone_intercom import async_unload_entry
+    hass, _, first = env
+    hass.config_entries = SimpleNamespace(async_unload_platforms=AsyncMock(return_value=True))
+    first['announcer'] = SimpleNamespace(stop=AsyncMock(side_effect=RuntimeError('boom')))
+    first['discovery'] = SimpleNamespace(stop=AsyncMock())
+    first['bridge'] = SimpleNamespace(stop=AsyncMock())
+    first['remove_listener'] = lambda: None
+    with pytest.raises(RuntimeError, match='boom'):
+        await async_unload_entry(hass, SimpleNamespace(entry_id='first'))
+    first['discovery'].stop.assert_awaited_once()
+    first['bridge'].stop.assert_awaited_once()
+    assert hass.data['kiosk_phone_intercom']['entries'] == {}

@@ -3,6 +3,7 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 
+from .access import async_require_admin
 from .const import DO_NOT_DISTURB, DOMAIN, PLAY_ANNOUNCEMENTS_LIVE
 from .notification_settings import STICKY, device_info, save_option
 
@@ -19,6 +20,8 @@ class _PhoneOptionSwitch(SwitchEntity):
     _attr_has_entity_name = True
     _attr_should_poll = False
     option: str
+    # Everyday controls belong to the phone's user; configuration is admin-only.
+    owner_allowed = True
 
     def __init__(self, entry):
         self.entry = entry
@@ -30,9 +33,11 @@ class _PhoneOptionSwitch(SwitchEntity):
         return self.entry.options.get(self.option, False)
 
     async def async_turn_on(self, **kwargs):
+        await async_require_admin(self, allow_owner=self.owner_allowed)
         self._set_option(True)
 
     async def async_turn_off(self, **kwargs):
+        await async_require_admin(self, allow_owner=self.owner_allowed)
         self._set_option(False)
 
     def _set_option(self, enabled):
@@ -69,6 +74,7 @@ class PlayAnnouncementsLiveSwitch(_PhoneOptionSwitch):
 
 class PersistentNotificationSwitch(_PhoneOptionSwitch):
     option = STICKY
+    owner_allowed = False
     _attr_entity_category = EntityCategory.CONFIG
     _attr_translation_key = 'notification_persistent'
     _attr_icon = 'mdi:bell-ring-outline'
@@ -92,6 +98,7 @@ class IntercomEncryptionSwitch(SwitchEntity):
         return self.entry.data.get('tls', False)
 
     async def _set_encryption(self, enabled):
+        await async_require_admin(self)
         if self.is_on == enabled:
             return
         self.hass.config_entries.async_update_entry(

@@ -411,9 +411,9 @@ async def main():
         dnd_id = setting_id('switch', 'do_not_disturb')
         assert dnd_id and hass.states.get(dnd_id).state == 'off'
         assert channel_id and vibration_id and persistent_id
-        await hass.services.async_call('text', 'set_value', {'entity_id': channel_id, 'value': 'Intercom'}, blocking=True)
-        await hass.services.async_call('text', 'set_value', {'entity_id': vibration_id, 'value': '0, 500'}, blocking=True)
-        await hass.services.async_call('switch', 'turn_on', {'entity_id': persistent_id}, blocking=True)
+        await hass.services.async_call('text', 'set_value', {'entity_id': channel_id, 'value': 'Intercom'}, blocking=True, context=Context(user_id=user.id))
+        await hass.services.async_call('text', 'set_value', {'entity_id': vibration_id, 'value': '0, 500'}, blocking=True, context=Context(user_id=user.id))
+        await hass.services.async_call('switch', 'turn_on', {'entity_id': persistent_id}, blocking=True, context=Context(user_id=user.id))
         assert entry.options['notification_channel'] == 'Intercom'
         bridge = hass.data['kiosk_phone_intercom']['entries'][entry.entry_id]['bridge']
         notifications = []
@@ -439,6 +439,9 @@ async def main():
         await bridge.notify(broadcast)
         assert len(notifications) == 1, 'a live broadcast should not send a duplicate notification'
         bridge.call = None
+        # Everyday switches (DND, live announcements) are written without a
+        # user context below, as an automation would; config entities above
+        # need the admin context.
         live_id = setting_id('switch', 'play_announcements_live')
         assert live_id and hass.states.get(live_id).state == 'on'
         await hass.services.async_call('switch', 'turn_off', {'entity_id': live_id}, blocking=True)
@@ -591,7 +594,7 @@ async def main():
                     assert (await next_matching(phone,lambda x:x.get('id')==1 and x.get('type')=='result'))['success']
                     idle = await next_matching(phone,lambda x:x.get('event',{}).get('state')=='idle')
                     assert idle['event']['kiosks'] == [
-                        {'id':'kiosk123', 'name':'Kitchen', 'status':'ready', 'video':True},
+                        {'id':'kiosk123', 'name':'Kitchen', 'status':'ready', 'video':True, 'announce':True},
                     ]
                     t=lambda: issue(KEY, 'call1', 'kiosk123', secrets.token_urlsafe(9))
                     res=await session.post(f'http://127.0.0.1:{bridge_port}/api/intercom/call',

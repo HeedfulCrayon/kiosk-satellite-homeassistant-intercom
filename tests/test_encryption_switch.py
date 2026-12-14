@@ -15,7 +15,11 @@ def setup_switch(data=None, reload_result=True):
         config_entry.data = data
     config_entries = SimpleNamespace(async_update_entry=Mock(side_effect=update),
                                      async_reload=AsyncMock(return_value=reload_result))
-    entity.hass = SimpleNamespace(config_entries=config_entries)
+    entity.hass = SimpleNamespace(
+        config_entries=config_entries,
+        auth=SimpleNamespace(async_get_user=AsyncMock(return_value=SimpleNamespace(is_active=True, is_admin=True))))
+    entity._context = SimpleNamespace(user_id='admin')
+    entity.entity_id = 'switch.phone_intercom_tls'
     return entity, entry, config_entries
 
 

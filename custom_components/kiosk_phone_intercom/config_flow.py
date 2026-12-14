@@ -7,6 +7,10 @@ from .const import DOMAIN, STT_ENTITY
 from .network import async_available_networks
 from .notifications import mobile_notify_target
 
+# The key's fingerprint is published for discovery, so a short key is
+# offline-dictionary-attackable. Require a real passphrase-length secret.
+MIN_KEY_LENGTH = 16
+
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     VERSION = 1
@@ -29,7 +33,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             notify_target = mobile_notify_target(self.hass, user_input['notify_entity'])
             if not notify_target:
                 errors['notify_entity'] = 'invalid_notify'
-            if not user_input['key'].strip():
+            key = user_input['key'].strip()
+            if len(key) < MIN_KEY_LENGTH:
                 errors['key'] = 'invalid_key'
             if user_input.get('user_id') not in {user.id for user in users}:
                 errors['user_id'] = 'invalid_user'
@@ -44,7 +49,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if stt is None:
                 errors[STT_ENTITY] = 'invalid_stt'
             if not errors:
-                data = {**user_input, 'notify_entity': notify_target[0],
+                data = {**user_input, 'key': key, 'notify_entity': notify_target[0],
                         'network': selected or next(iter(networks))}
                 data.pop(STT_ENTITY, None)
                 if stt:

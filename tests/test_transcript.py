@@ -44,3 +44,40 @@ async def test_transcript_stays_empty_when_whisper_rejects_the_audio():
 async def test_transcript_stays_empty_when_the_engine_is_missing():
     with patch('custom_components.kiosk_phone_intercom.transcript.async_get_speech_to_text_engine', return_value=None):
         assert await transcribe_pcm(hass(), 'stt.whisper', b'\x01\x00') == ''
+
+
+async def test_transcript_stays_empty_when_the_engine_raises():
+    engine = Engine()
+
+    async def boom(metadata, stream):
+        raise RuntimeError('engine exploded')
+
+    engine.async_process_audio_stream = boom
+    with patch('custom_components.kiosk_phone_intercom.transcript.async_get_speech_to_text_engine', return_value=engine):
+        assert await transcribe_pcm(hass(), 'stt.whisper', b'\x01\x00') == ''
+
+
+async def test_transcript_stays_empty_when_the_engine_hangs(monkeypatch):
+    import asyncio
+    monkeypatch.setattr('custom_components.kiosk_phone_intercom.transcript.TRANSCRIBE_TIMEOUT', 0.01)
+    engine = Engine()
+
+    async def hang(metadata, stream):
+        await asyncio.Event().wait()
+
+    engine.async_process_audio_stream = hang
+    with patch('custom_components.kiosk_phone_intercom.transcript.async_get_speech_to_text_engine', return_value=engine):
+        assert await transcribe_pcm(hass(), 'stt.whisper', b'\x01\x00') == ''
+
+
+def test_language_prefers_exact_match_over_prefix():
+    from custom_components.kiosk_phone_intercom.transcript import _language
+    engine = SimpleNamespace(supported_languages=['fil', 'fi', 'en-US'])
+    assert _language(engine, 'fi') == 'fi'
+    assert _language(engine, 'en') == 'en-US'
+    assert _language(engine, 'en-us') == 'en-US'
+    # 'fi' must not prefix-match 'fil' when Finnish itself is unavailable.
+    engine = SimpleNamespace(supported_languages=['fil', 'en'])
+    assert _language(engine, 'fi') == 'fil'  # falls back to first supported
+    engine = SimpleNamespace(supported_languages=['en', 'fil'])
+    assert _language(engine, 'fi') == 'en'

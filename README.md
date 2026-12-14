@@ -104,12 +104,12 @@ The intercom is not a background calling service, and notifications may not alwa
 
 Each phone also exposes read-only entities on its device page, updated as calls happen:
 
-- **Ringing** binary sensor — on while an incoming call rings, with `caller`/`caller_id` attributes.
+- **Ringing** binary sensor — on while an incoming call rings.
 - **In call** binary sensor — on while a call is connected.
-- **Call state** sensor — `idle`, `ringing`, `calling`, `connecting`, `in_call`, `listening`, or `ending`, with `caller`, `caller_id`, `kind`, `direction`, `last_caller`, `last_reason`, and `last_ended_at` attributes. Last-caller details are kept in memory only and reset when Home Assistant restarts.
-- **Call event** event entity — fires `ringing`, `answered`, `connected`, `declined`, `missed`, `ended`, `announcement_started`, and `announcement_ended`, with caller/kind/direction attributes.
+- **Call state** sensor — `idle`, `ringing`, `calling`, `connecting`, `in_call`, `listening`, or `ending`, with `kind`, `direction`, `last_outcome`, `last_reason`, and `last_ended_at` attributes.
+- **Call event** event entity — fires `ringing`, `answered`, `connected`, `declined`, `missed`, `ended`, `announcement_started`, and `announcement_ended`, with kind/direction attributes. `announcement_started` fires only once a listener actually connects, and `announcement_ended` only if it started.
 
-These describe the phone only. Kiosk state is already available from the kiosk's ESPHome sensors and events, so it is not mirrored here.
+These describe the phone only. Kiosk state is already available from the kiosk's ESPHome sensors and events, so it is not mirrored here. Caller identity is deliberately not included: unlike the phone's card and notifications, which are restricted to the assigned user, standard entities can be read by any Home Assistant user who can read entities (including the built-in Users and Read only groups) and are retained by Recorder. The entities therefore expose only that a call or announcement is happening, its kind and direction, and how it ended — not who called.
 
 Flash lights when the phone rings:
 

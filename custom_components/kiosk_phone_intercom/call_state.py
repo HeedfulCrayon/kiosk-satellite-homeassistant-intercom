@@ -4,6 +4,13 @@ The Bridge publishes a state snapshot on every transition; entities derive
 their state (and lifecycle events) from snapshot diffs instead of polling.
 Only phone state is exposed here: kiosk state already lives in the ESPHome
 sensors/events upstream provides, so it is not mirrored.
+
+Caller identity is deliberately not exposed: phone subscriptions are
+restricted to the assigned user, but standard entities are readable by
+every Home Assistant user who can read entities (including the built-in
+Users and Read only groups) and are retained by Recorder. The entities
+therefore carry only activity state, kind, direction, and the structured
+termination outcome/reason.
 """
 from datetime import datetime, timezone
 
@@ -20,9 +27,7 @@ EVENT_TYPES = ['ringing', 'answered', 'connected', 'declined', 'missed',
 
 
 def _attrs(snapshot):
-    return {'caller': snapshot.get('caller', ''),
-            'caller_id': snapshot.get('caller_id', ''),
-            'kind': snapshot.get('kind', 'call'),
+    return {'kind': snapshot.get('kind', 'call'),
             'direction': snapshot.get('direction', 'incoming')}
 
 
@@ -31,10 +36,14 @@ class CallStateTracker:
 
     def __init__(self, snapshot=None):
         self.snapshot = snapshot or {'state': 'idle'}
-        self.last_caller = ''
-        self.last_caller_id = ''
         self.last_reason = ''
+        self.last_outcome = ''
         self.last_ended_at = None
+        # Call ID whose announcement actually started (a listener
+        # connected); announcement_ended only fires for that call.
+        self._announcement_started_for = (
+            self.snapshot.get('call_id')
+            if self.snapshot.get('announcement_started') else None)
 
     @property
     def state(self):
@@ -42,10 +51,9 @@ class CallStateTracker:
 
     def attributes(self):
         attrs = _attrs(self.snapshot) if self.state != 'idle' else {
-            'caller': '', 'caller_id': '', 'kind': None, 'direction': None}
-        attrs.update(last_caller=self.last_caller,
-                     last_caller_id=self.last_caller_id,
-                     last_reason=self.last_reason,
+            'kind': None, 'direction': None}
+        attrs.update(last_reason=self.last_reason,
+                     last_outcome=self.last_outcome,
                      last_ended_at=self.last_ended_at)
         return attrs
 
@@ -53,34 +61,41 @@ class CallStateTracker:
         """Apply a snapshot; return [(event_type, attributes), ...]."""
         previous, self.snapshot = self.snapshot, snapshot
         before, after = previous.get('state', 'idle'), self.state
-        if before == after and previous.get('call_id') == snapshot.get('call_id'):
+        same_call = previous.get('call_id') == snapshot.get('call_id')
+        if (before == after and same_call
+                and bool(previous.get('announcement_started'))
+                == bool(snapshot.get('announcement_started'))):
             return []
         events = []
-        if after == 'ringing':
+        if after == 'ringing' and before != 'ringing':
             events.append(('ringing', _attrs(snapshot)))
-        elif after == 'listening':
-            events.append(('announcement_started', _attrs(snapshot)))
-        elif after == 'calling' and snapshot.get('kind') == 'broadcast':
-            events.append(('announcement_started', _attrs(snapshot)))
         elif after in ('connecting', 'in_call') and before == 'ringing':
             events.append(('answered', _attrs(snapshot)))
-        elif after == 'in_call' and snapshot.get('direction') == 'outgoing':
-            if snapshot.get('kind') != 'broadcast':
-                events.append(('connected', _attrs(snapshot)))
+        elif (after == 'in_call' and before != 'in_call'
+                and snapshot.get('direction') == 'outgoing'
+                and snapshot.get('kind') != 'broadcast'):
+            events.append(('connected', _attrs(snapshot)))
+        if (snapshot.get('kind') == 'broadcast'
+                and snapshot.get('announcement_started')
+                and self._announcement_started_for != snapshot.get('call_id')):
+            # First listener connected; dialing alone does not start an
+            # announcement, and a no-listener attempt emits nothing.
+            self._announcement_started_for = snapshot.get('call_id')
+            events.append(('announcement_started', _attrs(snapshot)))
         if after == 'idle' and before != 'idle':
             attrs = _attrs(previous)
-            reason = snapshot.get('reason', '')
-            self.last_caller = previous.get('caller', '')
-            self.last_caller_id = previous.get('caller_id', '')
-            self.last_reason = reason
+            outcome = snapshot.get('outcome', '')
+            self.last_reason = snapshot.get('reason', '')
+            self.last_outcome = outcome
             self.last_ended_at = (now or datetime.now(timezone.utc)).isoformat()
-            attrs['reason'] = reason
+            attrs['reason'] = self.last_reason
+            attrs['outcome'] = outcome
             if previous.get('kind') == 'broadcast':
-                events.append(('announcement_ended', attrs))
-            elif before == 'ringing' and reason == 'Call declined':
-                events.append(('declined', attrs))
-            elif before == 'ringing' and reason == 'No answer':
-                events.append(('missed', attrs))
+                if self._announcement_started_for == previous.get('call_id'):
+                    events.append(('announcement_ended', attrs))
+                self._announcement_started_for = None
+            elif outcome in ('declined', 'missed', 'ended'):
+                events.append((outcome, attrs))
             else:
                 events.append(('ended', attrs))
         return events

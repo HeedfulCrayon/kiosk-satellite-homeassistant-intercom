@@ -21,7 +21,7 @@ class RingingBinarySensor(CallStateEntity, BinarySensorEntity):
     @property
     def extra_state_attributes(self):
         attrs = self.tracker.attributes()
-        return {'caller': attrs['caller'], 'caller_id': attrs['caller_id']}
+        return {'kind': attrs['kind'], 'direction': attrs['direction']}
 
 
 class InCallBinarySensor(CallStateEntity, BinarySensorEntity):
@@ -37,5 +37,4 @@ class InCallBinarySensor(CallStateEntity, BinarySensorEntity):
     @property
     def extra_state_attributes(self):
         attrs = self.tracker.attributes()
-        return {'caller': attrs['caller'], 'caller_id': attrs['caller_id'],
-                'direction': attrs['direction']}
+        return {'kind': attrs['kind'], 'direction': attrs['direction']}

@@ -284,7 +284,9 @@ async def async_setup_entry(hass, entry):
         listening = c and c.kind == 'broadcast' and c.state == 'listening'
         if (c and (c.state == 'ringing' or listening) and event.data.get('action') == c.action
             and event.context.user_id == d['user_id']):
-            hass.async_create_task(bridge.end(notify_peer=True, expected=c))
+            hass.async_create_task(bridge.end(
+                notify_peer=True, expected=c,
+                outcome='declined' if c.state == 'ringing' else None))
 
     remove_listener = hass.bus.async_listen('mobile_app_notification_action', on_notification)
     active = {'bridge': bridge, 'subscribers': subscribers, 'entry': entry,
@@ -425,7 +427,8 @@ async def ws_action(hass, connection, msg):
                 connection, call_id=msg.get('call_id'),
                 still_subscribed=lambda: subscribers.get(connection) is subscription)
         elif action in ('decline', 'hangup'):
-            await active['bridge'].end(owner=connection, call_id=msg.get('call_id'))
+            await active['bridge'].end(owner=connection, call_id=msg.get('call_id'),
+                                       outcome='declined' if action == 'decline' else None)
         else:
             raise ValueError('Unknown action')
     except ValueError as exc:

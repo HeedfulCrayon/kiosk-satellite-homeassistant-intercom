@@ -332,3 +332,56 @@ async def test_superseded_during_retry_probe_never_republishes_peer(monkeypatch)
     await asyncio.wait_for(retry, 1)
     assert discovery.peers == {} and discovery.snapshot() == []
     discovery.bridge._publish_state.assert_not_called()
+
+
+async def test_updated_during_retry_probe_keeps_newer_peer(monkeypatch):
+    from zeroconf import ServiceStateChange
+    from custom_components.kiosk_phone_intercom import discovery as discovery_module
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class GatedSession(Session):
+        @asynccontextmanager
+        async def get(self, url, **kwargs):
+            started.set()
+            await release.wait()
+            async with super().get(url, **kwargs) as response:
+                yield response
+    # Both the retry probe and the fresh resolve probe answer successfully.
+    session = GatedSession([200, 200], identity())
+    discovery, peer, now = _evicted_kitchen(monkeypatch, session)
+
+    class CachedInfo:
+        port = 2324
+        decoded_properties = {'id': 'kitchen', 'name': 'Kitchen', 'port': '2324'}
+        def __init__(self, service_type, name):
+            assert name == peer.instance
+        def load_from_cache(self, zc):
+            return True
+        def parsed_addresses(self, version):
+            return ['192.168.1.2']
+    monkeypatch.setattr(discovery_module, 'AsyncServiceInfo', CachedInfo)
+
+    retry = asyncio.create_task(discovery._retry_evicted(now + 31))
+    await asyncio.wait_for(started.wait(), 1)
+    # The retry candidate stays private while its probe is pending, so a
+    # fresh announcement cannot reuse (and then lose) the same object.
+    assert discovery.peers == {}
+    # A real Updated callback supersedes the retry; its resolver inserts
+    # its own candidate and probes it while the retry probe is gated.
+    discovery._changed(None, discovery_module.SERVICE, peer.instance,
+                       ServiceStateChange.Updated)
+    for _ in range(100):
+        if discovery.peers:
+            break
+        await asyncio.sleep(0)
+    assert list(discovery.peers) == ['kitchen']
+    release.set()
+    await asyncio.wait_for(retry, 1)
+    await asyncio.wait_for(asyncio.gather(*discovery.tasks), 1)
+    # The superseded retry must not remove the newer peer: after both
+    # identity probes succeed the peer is in the roster and published.
+    assert discovery.evicted == {}
+    restored = discovery.peers['kitchen']
+    assert restored.status == 'ready' and restored.intercom_port == 8767
+    assert discovery.snapshot()[0]['announce'] is True
+    discovery.bridge._publish_state.assert_called()

@@ -249,8 +249,11 @@ class KioskDiscovery:
         except ValueError:
             return False
 
-    async def probe(self, peer, *, publish=True):
-        if self.closed or self.peers.get(peer.kiosk_id) is not peer:
+    async def probe(self, peer, *, publish=True, require_roster=True):
+        # require_roster=False probes a private candidate that is not in
+        # the roster yet (evicted-peer retry); the caller commits it only
+        # if it is still entitled to when the probe returns.
+        if self.closed or (require_roster and self.peers.get(peer.kiosk_id) is not peer):
             return
         try:
             # Kiosk admin certificates are commonly self-signed. This GET is
@@ -330,20 +333,25 @@ class KioskDiscovery:
                 return True, advertised  # Already back via another event.
             if len(self.peers) >= MAX_PEERS:
                 return False, advertised
-            self.peers[peer.kiosk_id] = peer
-            await self.probe(peer, publish=False)
-            if (self.closed or self.peers.get(peer.kiosk_id) is not peer
-                    or self.evicted.get(name) is not entry):
-                # Superseded while probing: withdraw our unpublished peer
-                # (a fresher resolve inserts its own) instead of publishing.
-                if self.peers.get(peer.kiosk_id) is peer:
-                    self.peers.pop(peer.kiosk_id, None)
+            # Keep the candidate private until it can commit: inserting
+            # it before the probe would let a fresh Added/Updated resolve
+            # reuse (and then lose) this same object when the superseded
+            # retry withdraws it. A newer event inserts its own candidate,
+            # which this retry must never remove.
+            await self.probe(peer, publish=False, require_roster=False)
+            if self.closed or self.evicted.get(name) is not entry:
+                # Superseded while probing: publish nothing and leave any
+                # peer a fresher resolve inserted untouched.
                 return False, advertised
             if peer.status == 'unreachable':
                 # Still advertised but identity is down: stay evicted and
                 # retry with backoff instead of flapping in the roster.
-                self.peers.pop(peer.kiosk_id, None)
                 return False, advertised
+            if peer.kiosk_id in self.peers:
+                return True, advertised  # Already back via another event.
+            if len(self.peers) >= MAX_PEERS:
+                return False, advertised
+            self.peers[peer.kiosk_id] = peer
             if name not in self.generations and len(self.generations) < 128:
                 self._next_generation += 1
                 self.generations[name] = (self._next_generation, time.monotonic())

@@ -1,10 +1,47 @@
 {
   "entity": {
+    "binary_sensor": {
+      "ringing": {
+        "name": "Sonnerie"
+      },
+      "in_call": {
+        "name": "En appel"
+      }
+    },
+    "event": {
+      "call_event": {
+        "name": "Événement d’appel",
+        "state": {
+          "ringing": "Sonnerie",
+          "answered": "Répondu",
+          "connected": "Connecté",
+          "declined": "Refusé",
+          "missed": "Manqué",
+          "ended": "Terminé",
+          "announcement_started": "Annonce commencée",
+          "announcement_ended": "Annonce terminée"
+        }
+      }
+    },
     "select": {
       "stt_entity": {
         "name": "Entité de transcription vocale",
         "state": {
           "none": "Aucune"
+        }
+      }
+    },
+    "sensor": {
+      "call_state": {
+        "name": "État de l’appel",
+        "state": {
+          "idle": "Inactif",
+          "ringing": "Sonnerie",
+          "calling": "Appel en cours",
+          "connecting": "Connexion",
+          "in_call": "En appel",
+          "listening": "Écoute d’une annonce",
+          "ending": "Fin de l’appel"
         }
       }
     },

@@ -219,6 +219,8 @@ class Bridge:
                  "audible_announcements": bool(self.play_announcements_live())}
         if c:
             state["kind"] = c.kind
+            state["caller_id"] = c.caller_id
+            state["direction"] = 'outgoing' if c.outgoing else 'incoming'
             if c.video_available or c.video_failed:
                 state['video'] = {'available': c.video_available, 'connected': c.video_socket is not None,
                                   'remote_camera': c.remote_camera, 'local_camera': c.local_camera,

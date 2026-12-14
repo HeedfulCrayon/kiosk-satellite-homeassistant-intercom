@@ -1,10 +1,47 @@
 {
   "entity": {
+    "binary_sensor": {
+      "ringing": {
+        "name": "Ringing"
+      },
+      "in_call": {
+        "name": "In call"
+      }
+    },
+    "event": {
+      "call_event": {
+        "name": "Call event",
+        "state": {
+          "ringing": "Ringing",
+          "answered": "Answered",
+          "connected": "Connected",
+          "declined": "Declined",
+          "missed": "Missed",
+          "ended": "Ended",
+          "announcement_started": "Announcement started",
+          "announcement_ended": "Announcement ended"
+        }
+      }
+    },
     "select": {
       "stt_entity": {
         "name": "Speech-to-text entity",
         "state": {
           "none": "None"
+        }
+      }
+    },
+    "sensor": {
+      "call_state": {
+        "name": "Call state",
+        "state": {
+          "idle": "Idle",
+          "ringing": "Ringing",
+          "calling": "Calling",
+          "connecting": "Connecting",
+          "in_call": "In call",
+          "listening": "Listening to announcement",
+          "ending": "Ending"
         }
       }
     },

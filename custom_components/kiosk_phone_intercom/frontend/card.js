@@ -31,9 +31,20 @@ class IntercomVideo {
     this.preview.hidden = true;
     document.addEventListener('visibilitychange', () => {
       const s = this.session;
-      if (!document.hidden && s?.reconnecting && !s.media) {
+      if (document.hidden) {
+        // Stop capture while hidden without hanging up; intent is
+        // preserved so returning to the tab resumes the camera.
+        if (s) {
+          s.wasCapturing = s.wasCapturing || !!s.capture;
+          this.stopCamera(s, true, false);
+        }
+        return;
+      }
+      if (s?.reconnecting && !s.media) {
         clearTimeout(s.retryTimer); s.retryTimer = null;
         this.openMedia(s);
+      } else if (s?.wasCapturing && s.ready && !s.capture) {
+        this.startCamera();
       }
     });
   }
@@ -364,8 +375,8 @@ class IntercomVideo {
     this.stopCamera(s, true);
   }
 
-  stopCamera(s, notify) {
-    if (notify) s.wasCapturing = false;  // Explicit off / camera failure.
+  stopCamera(s, notify, clearIntent = notify) {
+    if (clearIntent) s.wasCapturing = false;  // Explicit off / camera failure.
     const capture = s.capture;
     if (!capture) return;
     s.capture = null;
@@ -408,14 +419,21 @@ class KioskPhoneIntercomCard extends HTMLElement {
     this._video = new IntercomVideo(this);
     this._videoState = null; this._videoOwner = false; this._videoDial = null;
     this._closedVideoCall = '';
+    this._cameraIntentCall = '';
+    this._audioResume = null;
+    this._audioResumeFailedFor = '';
+    this._audioResumeNeeded = '';
+    this._seenSnapshot = false;
     this._onTransportDisconnect = () => {
+      // Temporary transport loss is not a hangup: close the media
+      // session and stop capture, but let the reconnect snapshot for
+      // the same call reopen video and audio (ownership handoff).
       this._clearVideo();
       const starting = this._startingAnnouncement;
       this._startingAnnouncement = null;
-      if (this._sendingAnnouncement) {
-        this._setTalking(false);
-        this._announcementRecipients = 0;
-      }
+      this._setTalking(false);
+      this._suspendMicrophone();
+      if (this._sendingAnnouncement) this._announcementRecipients = 0;
       if (starting || this._sendingAnnouncement) this._render();
     };
     this._onBlur = () => { if (this._pttMode()) this._setTalking(false); };
@@ -432,16 +450,25 @@ class KioskPhoneIntercomCard extends HTMLElement {
     this.shadowRoot.append(this._liveRegion);
     this._onVisibility = () => {
       if (document.hidden) {
-        this._videoDial = null;
-        if (this._video.session) this._video.stopCamera(this._video.session, true);
+        // Hiding the tab (including the hide before a reload) stops
+        // microphone/camera capture for privacy but keeps the call;
+        // ownership handoff reclaims it after a refresh. Camera
+        // suspension itself is handled by IntercomVideo.
+        if (this._sendingAnnouncement) { this._setTalking(false); return; }
+        if (this._state === 'idle') {
+          if (this._audio || this._drainingAudio || this._savedReplay) { this._closeAudio(); this._render(); }
+          return;
+        }
+        if (this._state !== 'listening') {
+          this._setTalking(false);
+          this._suspendMicrophone();
+        }
+        return;
       }
-      if (!document.hidden && this._state === 'listening') this._ensurePlayback(true);
-      // Hiding a conversation hangs up. An announcement only drops its microphone.
-      if (document.hidden && this._sendingAnnouncement) { this._setTalking(false); return; }
-      if (document.hidden && (this._audio || this._drainingAudio || this._savedReplay) && this._state !== 'listening') {
-        if (this._state === 'idle') { this._closeAudio(); this._render(); }
-        else this._hangup();
-      }
+      this._audioResumeFailedFor = '';
+      if (this._state === 'listening') this._ensurePlayback(true);
+      this._ensureCallAudio();
+      this._startRequestedVideo();
     };
     this._render();
   }
@@ -505,6 +532,8 @@ class KioskPhoneIntercomCard extends HTMLElement {
   }
   connectedCallback() { document.addEventListener('visibilitychange', this._onVisibility); window.addEventListener('blur', this._onBlur); this._subscribe(); }
   disconnectedCallback() {
+    if (this._audio && this._callId) this._audioResumeNeeded = this._callId;
+    this._seenSnapshot = false;
     this._clearVideo();
     document.removeEventListener('visibilitychange', this._onVisibility);
     window.removeEventListener('blur', this._onBlur);
@@ -536,6 +565,13 @@ class KioskPhoneIntercomCard extends HTMLElement {
     if (e.type === 'audio') { if (!this._sendingAnnouncement && this._live !== false) this._play(e.pcm); return; }
     if (e.type === 'video_key') { this._video.requestEncoderKey(e); return; }
     if (e.type === 'state') {
+      if (!this._seenSnapshot) {
+        this._seenSnapshot = true;
+        // First snapshot already owning a call means this card
+        // reclaimed it after a reload; reacquire its audio.
+        if (e.owner === true && e.kind !== 'broadcast' &&
+            ['calling', 'connecting', 'in_call'].includes(e.state)) this._audioResumeNeeded = e.call_id || '';
+      }
       const previous = this._state, previousCaller = this._caller, previousCall = this._callId;
       const previousInviteStatus = this._inviteStatus, previousKind = this._kind;
       const previousAnnouncementOwner = this._announcementOwner;
@@ -549,6 +585,15 @@ class KioskPhoneIntercomCard extends HTMLElement {
       this._videoState = e.kind !== 'broadcast' && this._callId && !this._closedVideoCall ? e.video : null;
       this._videoOwner = e.owner === true;
       this._video.sync(this._callId, this._state, e.direction, this._videoOwner, this._videoState);
+      if (this._cameraIntentCall && this._cameraIntentCall !== this._callId) this._cameraIntentCall = '';
+      if (this._cameraIntentCall && this._video.session?.call === this._callId) {
+        // Camera was on when transport/card was lost; restore intent
+        // for the reopened session (ready handler or visibility
+        // return starts capture; explicit off still clears it).
+        this._video.session.wasCapturing = this._video.session.wasCapturing || !this._video.session.capture;
+        this._cameraIntentCall = '';
+        if (this._video.session.ready) this._video.startCamera();
+      }
       const videoDial = this._videoDial;
       if (videoDial && e.kind !== 'broadcast' && this._videoOwner && this._callId &&
           (!videoDial.call || videoDial.call === this._callId)) {
@@ -569,6 +614,8 @@ class KioskPhoneIntercomCard extends HTMLElement {
         this._announcementDelete = null;
       }
       this._kiosks = Array.isArray(e.kiosks) ? e.kiosks : []; this._reason = e.reason || '';
+      if (e.state === 'idle') this._audioResumeNeeded = '';
+      this._ensureCallAudio();
       // Once the bridge publishes our call ID, only that call belongs to this
       // pending start. An unrelated call supersedes it without waiting for a reply.
       const starting = this._startingAnnouncement;
@@ -587,7 +634,8 @@ class KioskPhoneIntercomCard extends HTMLElement {
       }
       if (this._savedReplay && (e.state !== 'idle' || !isSaved(this._savedReplay.id))) this._closeAudio();
       if (!['idle', 'listening'].includes(e.state)) this._stopDrainingAudio();
-      if (e.state === 'in_call' && previous !== 'in_call' && !this._pttMode()) this._setTalking(true);
+      if (e.state === 'in_call' && !this._pttMode() && !this._talking &&
+          this._audio && !this._audio.micStopped) this._setTalking(true);
       // Roster and transcript updates are only shown in idle. Neither should
       // replace a held push-to-talk button during a call.
       if (e.state === 'idle' || previous !== e.state || previousCaller !== e.caller ||
@@ -598,16 +646,61 @@ class KioskPhoneIntercomCard extends HTMLElement {
     }
   }
   _startRequestedVideo() {
+    if (document.hidden) return;  // Keep the dial intent for visibility return.
     if (this._videoDial?.call !== this._callId || this._state !== 'in_call' || !this._video.session?.ready) return;
     this._videoDial = null;
     this._video.startCamera();
   }
-  _clearVideo() {
-    this._closedVideoCall = this._callId;
-    this._videoDial = null;
+  _clearVideo(suppress = false) {
+    // Only an explicit hangup suppresses video for this call ID.
+    // Transport loss / card removal preserves camera and dial intent
+    // so the same call can reopen video after handoff/reconnect.
+    if (suppress) {
+      this._closedVideoCall = this._callId;
+      this._cameraIntentCall = '';
+      this._videoDial = null;
+    } else if (this._callId && (this._video.session?.capture || this._video.session?.wasCapturing)) {
+      this._cameraIntentCall = this._callId;
+    }
     this._videoState = null;
     this._videoOwner = false;
     this._video.close();
+  }
+  _suspendMicrophone() {
+    const audio = this._audio;
+    if (!audio || audio.micStopped || this._announcementHold?.audio === audio) return;
+    audio.micStopped = true;
+    if (this._callId) this._audioResumeNeeded = this._callId;
+    audio.stream?.getTracks().forEach(track => track.stop());
+    if (audio.processor) { audio.processor.onaudioprocess = null; audio.processor.disconnect(); audio.processor = null; }
+    audio.source?.disconnect(); audio.source = null;
+    audio.silence?.disconnect(); audio.silence = null;
+    this._audioQueue.length = 0;
+  }
+  _ensureCallAudio() {
+    // Reacquire call audio after a reload/reconnect reclaim or a
+    // hidden-tab suspension. Only the owning connection may do this;
+    // announcements keep their hold-to-talk microphone lifecycle.
+    if (document.hidden || this._sendingAnnouncement || this._kind === 'broadcast') return;
+    if (!['calling', 'connecting', 'in_call'].includes(this._state) || !this._callId || !this._videoOwner) return;
+    if (this._closedVideoCall === this._callId) return;  // Explicit hangup.
+    if ((this._audio && !this._audio.micStopped) || this._audioResume ||
+        this._audioResumeFailedFor === this._callId) return;
+    // Only reacquire when capture was suspended, the call was
+    // reclaimed on first snapshot, or the user asked to talk; an
+    // owner snapshot alone must not grab the microphone.
+    if (!this._audio?.micStopped && this._audioResumeNeeded !== this._callId) return;
+    const callId = this._callId;
+    this._audioResume = this._prepareAudio(this._state, callId, true).then(() => {
+      if (this._audioResumeNeeded === callId) this._audioResumeNeeded = '';
+      if (this._state === 'in_call' && this._callId === callId && !this._pttMode()) this._setTalking(true);
+      this._render();
+    }).catch(error => {
+      if (this._callId === callId && ['calling', 'connecting', 'in_call'].includes(this._state)) {
+        this._audioResumeFailedFor = callId;
+        this._showError(error, 'Could not resume microphone: {error}');
+      }
+    }).finally(() => { this._audioResume = null; });
   }
   _render(focus = this.shadowRoot.activeElement?.dataset) {
     if (this._savedReplay) this._savedReplay.button = null;
@@ -838,7 +931,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
       const note = document.createElement('p'); note.className = 'call-reminder';
       note.textContent = this._t('This announcement was started on another screen.'); buttons.append(note);
     } else if (this._state === 'in_call') {
-      const reminder = document.createElement('p'); reminder.className = 'call-reminder'; reminder.textContent = this._t('Keep this screen open during the call.');
+      const reminder = document.createElement('p'); reminder.className = 'call-reminder'; reminder.textContent = this._t('Microphone and camera pause while this screen is hidden.');
       buttons.querySelector('button.ptt') ? buttons.insertBefore(reminder, buttons.children[1]) : buttons.insertBefore(reminder, buttons.firstChild);
       const details = document.createElement('details');
       const summary = document.createElement('summary'); summary.textContent = this._t('Audio diagnostics');
@@ -874,8 +967,14 @@ class KioskPhoneIntercomCard extends HTMLElement {
   }
   _setTalking(on) {
     const sendingAnnouncement = this._sendingAnnouncement;
-    on = !!on && this._state === 'in_call' && (!sendingAnnouncement ||
-      (this._announcementOwner && this._announcementRecipients > 0 && !this._busy && this.isConnected && !document.hidden));
+    if (on && !sendingAnnouncement) {
+      this._audio?.ctx?.resume?.().catch(() => {});
+      this._audioResumeFailedFor = '';
+      if (this._callId) this._audioResumeNeeded = this._callId;
+      this._ensureCallAudio();
+    }
+    on = !!on && !document.hidden && this._state === 'in_call' && (!sendingAnnouncement ||
+      (this._announcementOwner && this._announcementRecipients > 0 && !this._busy && this.isConnected));
     if (this._talking === on) return;
     this._talking = on;
     this._talkEpoch++;
@@ -910,6 +1009,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     const currentCall = () => this._state === 'in_call' && this._callId === callId &&
       (!hold || (this.isConnected && this._announcementOwner && this._announcementRecipients > 0));
     this._talkQueue = this._talkQueue.catch(() => {}).then(() => {
+      if (epoch < this._talkEpoch) return;  // Superseded; final epoch wins.
       if (!currentCall() || (hold && on && this._announcementHold !== hold)) return;
       if (hold && on) hold.sent = true;
       return this._hass.callWS({type:'kiosk_phone_intercom/talk', ...this._target(), on, segment:epoch, call_id:callId}).then(() => {
@@ -920,6 +1020,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
         }
       });
     }).catch(e => {
+      if (this._hass?.connection?.connected === false) return;
       if (currentCall() && this._talkEpoch === epoch) {
         this._talkReady = false;
         if (hold && on) this._setTalking(false);
@@ -1009,12 +1110,14 @@ class KioskPhoneIntercomCard extends HTMLElement {
     } catch(e) { this._setError(e); this._closeAudio(); }
     finally { this._busy = false; this._render(); }
   }
-  async _prepareAudio(expectedState, callId = this._callId) {
+  async _prepareAudio(expectedState, callId = this._callId, resume = false) {
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) throw new Error('Microphone requires a secure HTTPS connection.');
     this._closeAudio();
     const generation = ++this._audioGeneration;
-    const stillCurrent = () => this.isConnected && this._state === expectedState &&
-      this._callId === callId && this._audioGeneration === generation;
+    const stillCurrent = () => this.isConnected && this._callId === callId &&
+      this._audioGeneration === generation && (this._state === expectedState ||
+        (resume && this._kind !== 'broadcast' && this._videoOwner &&
+          ['calling', 'connecting', 'in_call'].includes(this._state)));
     const stream = await this._getMicrophone();
     if (!stillCurrent()) { stream.getTracks().forEach(t => t.stop()); throw new Error('Call state changed. Please try again.'); }
     this._audio = {stream};
@@ -1103,7 +1206,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     }
   }
   _capture(samples, rate) {
-    if (this._state !== 'in_call' || !this._talking || !this._audio) return;
+    if (document.hidden || this._state !== 'in_call' || !this._talking || !this._audio || this._audio.micStopped) return;
     const ratio = rate / 16000; const output = [];
     while (this._sourcePos < samples.length) {
       const x = Math.max(-1, Math.min(1, samples[Math.floor(this._sourcePos)]));
@@ -1124,7 +1227,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     this._flushAudio();
   }
   _flushAudio() {
-    if (this._state !== 'in_call' || !this._talking || !this._talkReady || !this._audio) return;
+    if (document.hidden || this._state !== 'in_call' || !this._talking || !this._talkReady || !this._audio || this._audio.micStopped) return;
     while (this._audioQueue.length && this._inflight < MAX_AUDIO_IN_FLIGHT) {
       const {pcm, segment} = this._audioQueue.shift();
       const generation = this._audioGeneration, callId = this._callId, started = performance.now();
@@ -1138,6 +1241,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
         this._metrics.rtt = this._metrics.rtt === null ? rtt : .8 * this._metrics.rtt + .2 * rtt;
         this._updateDiagnostics();
       }).catch(e => {
+        if (this._hass?.connection?.connected === false) return;  // Transport loss recovers via handoff.
         if (generation !== this._audioGeneration || callId !== this._callId || this._state !== 'in_call') return;
         if (this._sendingAnnouncement && segment !== this._talkEpoch) return;
         this._setError(e, 'Audio stopped: {error}');
@@ -1269,9 +1373,10 @@ class KioskPhoneIntercomCard extends HTMLElement {
     }
   }
   async _hangup() {
+    this._audioResumeNeeded = '';
     if (this._state === 'listening') this._dismissedAnnouncement = this._callId;
     this._closeAudio();
-    this._clearVideo();
+    this._clearVideo(true);
     await this._act('hangup');
     if (this._error) this._dismissedAnnouncement = null;
   }

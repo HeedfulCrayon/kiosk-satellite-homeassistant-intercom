@@ -464,8 +464,12 @@ class Bridge:
                     self._video_queue(c, {'type': 'key'})
                 self._spawn(self._connect_outgoing(c))
         else:
-            self.last_reason = {'decline':'Call declined', 'missed':'No answer',
-                                'cancel':'Call cancelled', 'hangup':'Call ended'}[action]
+            if c.kind == 'broadcast':
+                self.last_reason = ('Announcement ended' if c.announcement_started
+                                    else 'The announcement did not connect')
+            else:
+                self.last_reason = {'decline':'Call declined', 'missed':'No answer',
+                                    'cancel':'Call cancelled', 'hangup':'Call ended'}[action]
             outcome = {'decline': 'declined', 'missed': 'missed'}.get(action, 'ended')
             await self.end(notify_peer=False, expected=c, outcome=outcome)
         return web.json_response({'ok': True})
@@ -792,12 +796,16 @@ class Bridge:
             # never inferred from the display reason. A local end while an
             # incoming call is still ringing is a decline (dashboard and
             # Companion Decline both land here); peer cancel/timeout pass
-            # their outcome explicitly above.
-            if outcome is None:
-                if c.kind == 'broadcast':
-                    outcome = ('announcement_ended' if c.announcement_started
-                               else 'announcement_not_connected')
-                elif action in ('decline', 'missed'):
+            # their outcome explicitly above. Announcements always report
+            # their announcement-specific outcome, whatever the teardown
+            # source: a peer HTTP hangup cleaning up an accepted invite
+            # (phone-to-phone announcements do this when audio cannot
+            # open) must not downgrade it to a generic call outcome.
+            if c.kind == 'broadcast':
+                outcome = ('announcement_ended' if c.announcement_started
+                           else 'announcement_not_connected')
+            elif outcome is None:
+                if action in ('decline', 'missed'):
                     outcome = 'declined' if action == 'decline' else 'missed'
                 elif c.state == 'ringing' and not c.outgoing:
                     outcome = 'declined'

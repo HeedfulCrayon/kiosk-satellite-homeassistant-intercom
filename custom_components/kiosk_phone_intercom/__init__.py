@@ -32,7 +32,7 @@ from .transcript import transcribe_pcm
 _LOGGER = logging.getLogger(__name__)
 MANAGEMENT_PATH = 'kiosk-phone-intercom-manage'
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
-PLATFORMS = ['select', 'switch', 'text']
+PLATFORMS = ['binary_sensor', 'event', 'select', 'sensor', 'switch', 'text']
 TRANSCRIPTION_TIMEOUT = 20
 
 
@@ -164,9 +164,16 @@ async def async_setup_entry(hass, entry):
             title=translated.get('setup_title', 'Phone Intercom setup'), notification_id='kiosk_phone_intercom_dashboard')
     d = entry.data
     subscribers = {}
+    state_listeners = set()
     virtual_id = 'phone-' + entry.entry_id.lower()[:20]
 
     def publish(event, owner):
+        if event.get('type') == 'state':
+            for listener in list(state_listeners):
+                try:
+                    listener(event)
+                except Exception:
+                    _LOGGER.exception('Could not deliver call state to entities')
         for connection, send in list(subscribers.items()):
             if owner is None or connection is owner:
                 try:
@@ -277,11 +284,14 @@ async def async_setup_entry(hass, entry):
         listening = c and c.kind == 'broadcast' and c.state == 'listening'
         if (c and (c.state == 'ringing' or listening) and event.data.get('action') == c.action
             and event.context.user_id == d['user_id']):
-            hass.async_create_task(bridge.end(notify_peer=True, expected=c))
+            hass.async_create_task(bridge.end(
+                notify_peer=True, expected=c,
+                outcome='declined' if c.state == 'ringing' else None))
 
     remove_listener = hass.bus.async_listen('mobile_app_notification_action', on_notification)
     active = {'bridge': bridge, 'subscribers': subscribers, 'entry': entry,
-              'announcer': announcer, 'discovery': discovery, 'remove_listener': remove_listener}
+              'announcer': announcer, 'discovery': discovery, 'remove_listener': remove_listener,
+              'state_listeners': state_listeners}
     hass.data[DOMAIN].setdefault('entries', {})[entry.entry_id] = active
     try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -417,7 +427,8 @@ async def ws_action(hass, connection, msg):
                 connection, call_id=msg.get('call_id'),
                 still_subscribed=lambda: subscribers.get(connection) is subscription)
         elif action in ('decline', 'hangup'):
-            await active['bridge'].end(owner=connection, call_id=msg.get('call_id'))
+            await active['bridge'].end(owner=connection, call_id=msg.get('call_id'),
+                                       outcome='declined' if action == 'decline' else None)
         else:
             raise ValueError('Unknown action')
     except ValueError as exc:

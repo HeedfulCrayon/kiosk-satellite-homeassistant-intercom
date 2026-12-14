@@ -157,6 +157,7 @@ class Call:
     audible: bool = True
     recorded: bytearray = field(default_factory=bytearray)
     broadcast: Broadcast | None = None  # Outgoing fan-out only.
+    announcement_started: bool = False  # A listener actually connected.
     video_available: bool = False
     video_failed: bool = False
     video_socket: object = None
@@ -208,6 +209,7 @@ class Bridge:
         self.lock = asyncio.Lock()
         self.discovery = None
         self.last_reason = ''
+        self.last_outcome = ''
         self.broadcast_tasks = set()
         self.background_tasks = set()
         self.video_generation = 0
@@ -215,10 +217,14 @@ class Bridge:
     def snapshot(self):
         c = self.call
         state = {"state": c.state if c else "idle", "caller": c.name if c else "", "call_id": c.call_id if c else "",
-                 "reason": self.last_reason if not c else "", "kiosks": self.discovery.snapshot() if self.discovery else [],
+                 "reason": self.last_reason if not c else "",
+                 "outcome": self.last_outcome if not c else "",
+                 "kiosks": self.discovery.snapshot() if self.discovery else [],
                  "audible_announcements": bool(self.play_announcements_live())}
         if c:
             state["kind"] = c.kind
+            state["caller_id"] = c.caller_id
+            state["direction"] = 'outgoing' if c.outgoing else 'incoming'
             if c.video_available or c.video_failed:
                 state['video'] = {'available': c.video_available, 'connected': c.video_socket is not None,
                                   'remote_camera': c.remote_camera, 'local_camera': c.local_camera,
@@ -230,6 +236,8 @@ class Bridge:
             elif c.kind == "broadcast":
                 state["caller_id"] = c.caller_id
                 state["live"] = c.audible
+            if c.kind == "broadcast":
+                state["announcement_started"] = c.announcement_started
         if c and c.state == "calling" and c.invite_status:
             state["invite_status"] = c.invite_status
         state["announcements"] = [
@@ -380,6 +388,7 @@ class Bridge:
             if self.call:
                 return web.json_response({'status': 'busy'})
             self.last_reason = ''
+            self.last_outcome = ''
             c = Call(call_id, sender, request.remote, port, name, 'KPI_DECLINE_' + secrets.token_urlsafe(24),
                      state='listening' if listening else 'ringing', kind=kind,
                      audible=bool(self.play_announcements_live()) and not quiet if listening else True)
@@ -411,17 +420,19 @@ class Bridge:
         try:
             await asyncio.sleep(seconds)
             if self.call is c:
+                outcome = None
                 if c.broadcast is not None:
                     self.last_reason = 'Announcement ended'
                 elif c.state == 'calling':
                     self.last_reason = 'No answer'
+                    outcome = 'missed'
                 elif c.state == 'connecting':
                     self.last_reason = 'Unable to connect audio'
                 elif c.kind == 'broadcast' and c.socket is None:
                     self.last_reason = 'The announcement did not connect'
                 elif c.kind == 'broadcast':
                     self.last_reason = 'Announcement ended'
-                await self.end(notify_peer=True, action=action, expected=c)
+                await self.end(notify_peer=True, action=action, expected=c, outcome=outcome)
         except asyncio.CancelledError:
             pass
 
@@ -453,9 +464,14 @@ class Bridge:
                     self._video_queue(c, {'type': 'key'})
                 self._spawn(self._connect_outgoing(c))
         else:
-            self.last_reason = {'decline':'Call declined', 'missed':'No answer',
-                                'cancel':'Call cancelled', 'hangup':'Call ended'}[action]
-            await self.end(notify_peer=False, expected=c)
+            if c.kind == 'broadcast':
+                self.last_reason = ('Announcement ended' if c.announcement_started
+                                    else 'The announcement did not connect')
+            else:
+                self.last_reason = {'decline':'Call declined', 'missed':'No answer',
+                                    'cancel':'Call cancelled', 'hangup':'Call ended'}[action]
+            outcome = {'decline': 'declined', 'missed': 'missed'}.get(action, 'ended')
+            await self.end(notify_peer=False, expected=c, outcome=outcome)
         return web.json_response({'ok': True})
 
     async def _send_signal(self, c, action, *, endpoint=None):
@@ -492,6 +508,7 @@ class Bridge:
             if self.call:
                 raise ValueError('Another call is already active')
             self.last_reason = ''
+            self.last_outcome = ''
             call_id = secrets.token_urlsafe(18)
             c = Call(call_id, peer.kiosk_id, peer.address, peer.intercom_port, peer.name, '',
                      state='calling', owner=owner, outgoing=True)
@@ -544,6 +561,7 @@ class Bridge:
             if not peers:
                 raise ValueError('No devices are ready to receive announcements')
             self.last_reason = ''
+            self.last_outcome = ''
             b = Broadcast(asyncio.get_running_loop().create_future(), len(peers))
             c = Call(secrets.token_urlsafe(18), self.virtual_id, '', 0, '', '', state='calling',
                      owner=owner, outgoing=True, kind='broadcast', broadcast=b)
@@ -621,6 +639,7 @@ class Bridge:
             b.recipients[peer.kiosk_id] = queue, asyncio.current_task()
             b.pending -= 1
             pending = False
+            c.announcement_started = True
             c.state = 'in_call'
             self._publish_state()
             if not b.started.done():
@@ -766,13 +785,33 @@ class Bridge:
             await self.end(notify_peer=False, expected=c)
             raise ValueError('The kiosk did not accept the answer')
 
-    async def end(self, notify_peer=True, action=None, owner=None, expected=None, call_id=None):
+    async def end(self, notify_peer=True, action=None, owner=None, expected=None, call_id=None, outcome=None):
         async with self.lock:
             c = self._call_for_action(call_id)
             if not c or (expected is not None and c is not expected):
                 return
             if owner is not None and c.owner is not None and c.owner is not owner:
                 raise ValueError('Call belongs to another connection')
+            # Structured termination outcome for the automation entities;
+            # never inferred from the display reason. A local end while an
+            # incoming call is still ringing is a decline (dashboard and
+            # Companion Decline both land here); peer cancel/timeout pass
+            # their outcome explicitly above. Announcements always report
+            # their announcement-specific outcome, whatever the teardown
+            # source: a peer HTTP hangup cleaning up an accepted invite
+            # (phone-to-phone announcements do this when audio cannot
+            # open) must not downgrade it to a generic call outcome.
+            if c.kind == 'broadcast':
+                outcome = ('announcement_ended' if c.announcement_started
+                           else 'announcement_not_connected')
+            elif outcome is None:
+                if action in ('decline', 'missed'):
+                    outcome = 'declined' if action == 'decline' else 'missed'
+                elif c.state == 'ringing' and not c.outgoing:
+                    outcome = 'declined'
+                else:
+                    outcome = 'ended'
+            self.last_outcome = outcome
             if c.timer and c.timer is not asyncio.current_task():
                 c.timer.cancel()
             b = c.broadcast
@@ -1194,7 +1233,9 @@ class Bridge:
             return
         c.socket = ws
         # An announcement stays listen-only. A call becomes a conversation.
-        if c.kind != 'broadcast':
+        if c.kind == 'broadcast':
+            c.announcement_started = True
+        else:
             c.state = 'in_call'
         c.timer.cancel()
         c.timer = asyncio.create_task(self._expire(c, 600, 'hangup'))

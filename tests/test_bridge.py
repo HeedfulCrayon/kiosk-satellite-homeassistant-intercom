@@ -542,3 +542,37 @@ async def test_announcement_lifecycle_starts_when_socket_connects(setup_peer):
         await asyncio.wait_for(ws.receive(), 2)
     assert bridge.snapshot()['outcome'] == 'announcement_ended'
     assert _lifecycle(events) == ['announcement_started', 'announcement_ended']
+
+
+async def _peer_hangup(client, base, call):
+    return await client.post(base + f'/api/intercom/call/{call}',
+                             json={'action': 'hangup'},
+                             headers={'Authorization': 'Bearer ' + token(call)})
+
+
+async def test_announcement_peer_hangup_before_socket_reports_not_connected(setup_peer):
+    # Phone-to-phone announcements clean up an accepted invite with an
+    # HTTP hangup when audio cannot open; that teardown must keep the
+    # announcement-specific outcome instead of a generic 'ended'.
+    bridge, base, port, signals, events, _, client = setup_peer
+    await invite(client, base, port, call='announce-1', kind='broadcast')
+    assert bridge.snapshot()['announcement_started'] is False
+    hangup = await _peer_hangup(client, base, 'announce-1')
+    assert hangup.status == 200 and bridge.call is None
+    assert bridge.snapshot()['outcome'] == 'announcement_not_connected'
+    assert bridge.snapshot()['reason'] == 'The announcement did not connect'
+    assert _lifecycle(events) == []
+
+
+async def test_announcement_peer_hangup_after_socket_reports_announcement_ended(setup_peer):
+    bridge, base, port, signals, events, _, client = setup_peer
+    await invite(client, base, port, call='announce-1', kind='broadcast')
+    async with client.ws_connect(base.replace('http:', 'ws:') + '/api/intercom/audio/announce-1',
+                                  params={'token': token('announce-1')}) as ws:
+        assert await ws.receive_json() == {'type': 'talk', 'on': False}
+        assert bridge.snapshot()['announcement_started'] is True
+        hangup = await _peer_hangup(client, base, 'announce-1')
+        assert hangup.status == 200 and bridge.call is None
+    assert bridge.snapshot()['outcome'] == 'announcement_ended'
+    assert bridge.snapshot()['reason'] == 'Announcement ended'
+    assert _lifecycle(events) == ['announcement_started', 'announcement_ended']

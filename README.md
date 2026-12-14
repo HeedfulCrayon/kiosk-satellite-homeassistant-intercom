@@ -100,6 +100,60 @@ Android controls notification sounds in the phone's Companion app notification-c
 
 The intercom is not a background calling service, and notifications may not always arrive. Home Assistant's view visibility hides other users' tabs; it does not prevent someone from opening a view directly. Calls remain limited to the Home Assistant user assigned to that phone.
 
+### Call-state entities for automations
+
+Each phone also exposes read-only entities on its device page, updated as calls happen:
+
+- **Ringing** binary sensor — on while an incoming call rings, with `caller`/`caller_id` attributes.
+- **In call** binary sensor — on while a call is connected.
+- **Call state** sensor — `idle`, `ringing`, `calling`, `connecting`, `in_call`, `listening`, or `ending`, with `caller`, `caller_id`, `kind`, `direction`, `last_caller`, `last_reason`, and `last_ended_at` attributes. Last-caller details are kept in memory only and reset when Home Assistant restarts.
+- **Call event** event entity — fires `ringing`, `answered`, `connected`, `declined`, `missed`, `ended`, `announcement_started`, and `announcement_ended`, with caller/kind/direction attributes.
+
+These describe the phone only. Kiosk state is already available from the kiosk's ESPHome sensors and events, so it is not mirrored here.
+
+Flash lights when the phone rings:
+
+```yaml
+automation:
+  - alias: Flash lights on intercom ring
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.phone_ringing
+        to: "on"
+    actions:
+      - action: light.turn_on
+        target:
+          entity_id: light.hallway
+        data:
+          flash: short
+```
+
+Pause media during a call, and resume after:
+
+```yaml
+automation:
+  - alias: Pause media during intercom call
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.phone_in_call
+        to: "on"
+    actions:
+      - action: media_player.media_pause
+        target:
+          entity_id: media_player.living_room
+  - alias: Resume media after intercom call
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.phone_in_call
+        to: "off"
+    actions:
+      - action: media_player.media_play
+        target:
+          entity_id: media_player.living_room
+```
+
+Entity IDs depend on the phone's device name; check the phone's device page for yours.
+
 ## If something isn't working
 
 - **A kiosk or phone doesn't appear:** Check that the kiosk's discovery and intercom settings are enabled, that it uses the same key, and that it can reach Home Assistant. Allow a little time for devices to appear.

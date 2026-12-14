@@ -172,6 +172,7 @@ class Call:
     remote_camera: bool = False
     local_camera: bool = False
     video_data: VideoRelay | None = None
+    video_rejoin_generation: int = 0
 
 
 @dataclass
@@ -950,6 +951,7 @@ class Bridge:
         c.video_failed = False
         v = c.video_data = VideoRelay()
         c.video_reconnecting = False
+        c.video_rejoin_generation += 1
         c.video_frames_seen = False
         self._publish_state()
         if c.owner is not None and c.state in ('connecting', 'in_call'):
@@ -1033,7 +1035,8 @@ class Bridge:
                     c.video_reconnecting = True
                     c.video_failed = False
                     if not c.outgoing:
-                        self._spawn(self._video_rejoin_timeout(c))
+                        c.video_rejoin_generation += 1
+                        self._spawn(self._video_rejoin_timeout(c, c.video_rejoin_generation))
                 if self.call is c:
                     self._publish_state()
 
@@ -1057,9 +1060,12 @@ class Bridge:
         except asyncio.CancelledError:
             pass
 
-    async def _video_rejoin_timeout(self, c):
+    async def _video_rejoin_timeout(self, c, generation):
         await asyncio.sleep(VIDEO_INCOMING_REJOIN_SECONDS)
-        if self.call is c and c.video_socket is None and c.video_reconnecting:
+        # Only the latest disconnect's timer may fail the video; an
+        # earlier timer must not cut a second rejoin window short.
+        if (self.call is c and c.video_rejoin_generation == generation
+                and c.video_socket is None and c.video_reconnecting):
             c.video_reconnecting = False
             c.video_failed = True
             self._publish_state()
@@ -1093,17 +1099,44 @@ class Bridge:
         v.browser_claimed = True
         return c, v
 
+    def _release_browser_claim(self, c, v, ws):
+        """Release a browser claim synchronously; safe under cancellation."""
+        if v.browser_socket not in (None, ws):
+            return  # A newer browser socket already owns the claim.
+        v.browser_ready = False
+        v.browser_socket = None
+        if v.browser_key_timer is not None:
+            v.browser_key_timer.cancel()
+            v.browser_key_timer = None
+        if self.call is c and c.video_data is v:
+            # Browser drop/tab refresh is recoverable: release the claim
+            # so a fresh ticket can rejoin the same stream. Kiosk link
+            # stays up; camera state resyncs on rejoin.
+            v.browser_claimed = False
+            v.ticket_digest = None
+            v.in_key = True
+            v.consumed = v.published
+            while not v.browser_queue.empty():
+                v.browser_queue.get_nowait()
+            if c.local_camera:
+                c.local_camera = False
+                v.camera_epoch += 1
+                v.out_key = True
+                self._video_queue(c, {'type': 'camera', 'on': False})
+            self._publish_state()
+        else:
+            v.browser_claimed = False
+
     async def browser_video(self, request, c, v):
         ws = web.WebSocketResponse(protocols=('kiosk-intercom-video',), max_msg_size=MAX_VIDEO + 1, heartbeat=20)
-        await ws.prepare(request)
-        if (self.call is not c or c.video_data is not v or not v.ticket_subscription()
-                or c.video_socket is None or (c.state != 'in_call' if c.outgoing else c.state not in ('connecting', 'in_call'))):
-            v.browser_claimed = False  # A failed claim must not latch video.
-            await ws.close()
-            return ws
-        v.browser_socket = ws
         writer = None
         try:
+            await ws.prepare(request)
+            if (self.call is not c or c.video_data is not v or not v.ticket_subscription()
+                    or c.video_socket is None or (c.state != 'in_call' if c.outgoing else c.state not in ('connecting', 'in_call'))):
+                await ws.close()
+                return ws
+            v.browser_socket = ws
             await asyncio.wait_for(ws.send_json({'type': 'ready'}), 2)
             v.browser_ready = True
             self._request_video_key(c, v)
@@ -1133,29 +1166,14 @@ class Bridge:
         except (ClientError, OSError, RuntimeError, ValueError, asyncio.TimeoutError):
             pass
         finally:
-            v.browser_ready = False
-            v.browser_socket = None
-            if v.browser_key_timer is not None:
-                v.browser_key_timer.cancel()
+            # Synchronous release first: HA cancelling this media handler
+            # must not latch the claim or strand queued frames.
+            self._release_browser_claim(c, v, ws)
             if writer:
                 writer.cancel()
-                await asyncio.gather(writer, return_exceptions=True)
-            if self.call is c and c.video_data is v:
-                # Browser drop/tab refresh is recoverable: release the
-                # claim so a fresh ticket can rejoin the same stream.
-                # Kiosk link stays up; camera state resyncs on rejoin.
-                v.browser_claimed = False
-                v.ticket_digest = None
-                v.in_key = True
-                v.consumed = v.published
-                while not v.browser_queue.empty():
-                    v.browser_queue.get_nowait()
-                if c.local_camera:
-                    c.local_camera = False
-                    v.camera_epoch += 1
-                    v.out_key = True
-                    self._video_queue(c, {'type': 'camera', 'on': False})
-                self._publish_state()
+                # Shield cleanup so a cancelled handler still reaps the
+                # writer; cancellation then propagates to the caller.
+                await asyncio.shield(asyncio.gather(writer, return_exceptions=True))
         return ws
 
     async def _browser_video_writer(self, c, v, ws):

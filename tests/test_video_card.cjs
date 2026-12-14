@@ -78,7 +78,7 @@ const { JSDOM } = require('jsdom');
   };
   const tick = () => new Promise(resolve=>setImmediate(resolve));
   const until = async (condition) => {
-    const deadline = Date.now() + 1000;
+    const deadline = Date.now() + 3000;
     while (!condition() && Date.now() < deadline) await tick();
     assert(condition(),'expected asynchronous media socket setup');
   };
@@ -232,6 +232,16 @@ const { JSDOM } = require('jsdom');
   current.close();
   assert.equal(streams[3].stopped,true,'raw media loss stops capture without ending the call');
   assert(buttons().some(button => button.textContent === 'Hang up'));
+  assert.match(card.shadowRoot.textContent,/Reconnecting video/,'browser drop shows reconnecting, not terminal failure');
+  // Bounded reopen with a fresh ticket rejoins the same call.
+  await until(()=>sockets.length === previousSockets+2);
+  const rejoined = sockets.at(-1);
+  assert.notEqual(rejoined.protocols[1], current.protocols[1], 'rejoin uses a fresh one-use ticket');
+  rejoined.deliver('{"type":"ready"}'); await tick();
+  assert.doesNotMatch(card.shadowRoot.textContent,/Reconnecting video|Video connection lost/);
+  // Sequence restart after rejoin resets the decoder instead of dropping frames.
+  rejoined.deliver(packet(true,1)); await tick();
+  assert(decoders.length >= 2, 'sequence reset creates a fresh decoder');
   card.remove();
   w.close();
   console.log('Video card simulation passed: roster, incoming privacy, H.264 decode/encode, PTT, permissions and camera cleanup');

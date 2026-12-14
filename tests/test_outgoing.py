@@ -146,10 +146,13 @@ async def test_outgoing_video_socket_failure_keeps_audio_call(outgoing_env):
     state.update(video=True, accept_video=True, fail_video_handshake=True)
     await bridge.place_call(object(), 'living-room', video=True)
     call = bridge.call
+    # A failed video handshake now retries with backoff instead of
+    # failing terminally; the audio call is unaffected either way.
     async with asyncio.timeout(1):
-        while not bridge.snapshot()['video'].get('failed'):
+        while not bridge.snapshot()['video'].get('reconnecting'):
             await asyncio.sleep(.001)
     assert not bridge.snapshot()['video']['connected']
+    assert not bridge.snapshot()['video']['failed']
     assert (await answer(bridge, call.call_id, client)).status == 200
     assert await asyncio.wait_for(received.get(), 1) == '{"type": "talk", "on": false}'
     assert bridge.call is call and call.state == 'in_call'

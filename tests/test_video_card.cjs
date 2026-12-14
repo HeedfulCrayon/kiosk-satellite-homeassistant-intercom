@@ -242,6 +242,29 @@ const { JSDOM } = require('jsdom');
   // Sequence restart after rejoin resets the decoder instead of dropping frames.
   rejoined.deliver(packet(true,1)); await tick();
   assert(decoders.length >= 2, 'sequence reset creates a fresh decoder');
+  // Camera intent survives a rejected first reopen.
+  const streamsAfterRejoin = streams.length;
+  assert(streamsAfterRejoin > 4, 'camera auto-restarts after rejoin');
+  rejoined.close();
+  await until(()=>sockets.length === previousSockets+3);
+  sockets.at(-1).close();  // Rejected reopen: intent must not be lost.
+  await until(()=>sockets.length === previousSockets+4);
+  sockets.at(-1).deliver('{"type":"ready"}'); await tick(); await tick();
+  assert(streams.length > streamsAfterRejoin, 'camera restarts after rejected reopen');
+  // Explicit camera-off stays off across a new kiosk stream ID.
+  click('Turn camera off'); await tick();
+  const streamsOff = streams.length;
+  send('in_call',{call_id:'current', video:{...video,stream:19}, owner:true});
+  await until(()=>sockets.length === previousSockets+5);
+  sockets.at(-1).deliver('{"type":"ready"}'); await tick(); await tick();
+  assert.equal(streams.length, streamsOff, 'explicit camera-off stays off on new stream');
+  // Camera-on intent carries across a new kiosk stream ID.
+  click('Turn camera on'); await tick();
+  const streamsOn = streams.length;
+  send('in_call',{call_id:'current', video:{...video,stream:20}, owner:true});
+  await until(()=>sockets.length === previousSockets+6);
+  sockets.at(-1).deliver('{"type":"ready"}'); await tick(); await tick();
+  assert(streams.length > streamsOn, 'camera intent carries to new stream ID');
   card.remove();
   w.close();
   console.log('Video card simulation passed: roster, incoming privacy, H.264 decode/encode, PTT, permissions and camera cleanup');

@@ -545,27 +545,30 @@ async def test_broadcast_reports_no_listeners_without_inviting_ineligible_peers(
     assert not actions
 
 
-async def test_unsubscribing_cleans_up_a_late_broadcast_acceptance(outgoing_env):
+async def test_refresh_resubscribe_reclaims_late_broadcast_acceptance(outgoing_env):
     bridge, _, peer, state, _, _, actions, _ = outgoing_env
     state.update(invite_started=asyncio.Event(), invite_gate=asyncio.Event(), invite_status='listening')
     connection = Mock(subscriptions={})
     connection.user.id = 'allowed'
-    active = {'bridge': bridge, 'entry': SimpleNamespace(data={'user_id': 'allowed'}), 'subscribers': {}}
+    active = {'bridge': bridge, 'entry': SimpleNamespace(data={'user_id': 'allowed'}), 'subscribers': {},
+              'owner_grace': None}
     hass = SimpleNamespace(data={'kiosk_phone_intercom': {'entries': {'phone': active}}},
                            async_create_task=asyncio.create_task)
     ws_subscribe(hass, connection, {'id': 1, 'entry_id': 'phone'})
     dialing = asyncio.create_task(ws_broadcast.__wrapped__(hass, connection, {'id': 2, 'entry_id': 'phone'}))
     try:
         await asyncio.wait_for(state['invite_started'].wait(), 2)
-        connection.subscriptions.pop(1)()
+        connection.subscriptions.pop(1)()  # Dashboard refresh.
         ws_subscribe(hass, connection, {'id': 3, 'entry_id': 'phone'})
-        await asyncio.wait_for(dialing, 2)
-        connection.send_error.assert_called_once_with(2, 'call_error', 'Announcement ended')
-        assert bridge.snapshot()['state'] == 'idle'
+        state['invite_gate'].set()
+        await asyncio.wait_for(dialing, 2)  # Reclaimed, not ended.
+        connection.send_error.assert_not_called()
+        assert bridge.snapshot()['state'] != 'idle'
+        await bridge.end(owner=connection)
     finally:
         state['invite_gate'].set()
     await asyncio.wait_for(asyncio.gather(*bridge.broadcast_tasks), 2)
-    assert peer['ws'] is None and actions == ['hangup'] and not bridge.broadcast_tasks
+    assert bridge.snapshot()['state'] == 'idle' and not bridge.broadcast_tasks
 
 
 async def test_broadcast_does_not_signal_a_peer_that_explicitly_rejected_the_invite(outgoing_env):

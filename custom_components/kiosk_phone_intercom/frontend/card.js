@@ -51,10 +51,14 @@ class IntercomVideo {
   sync(call, state, direction, owner, video) {
     const accepted = state === 'in_call' || (state === 'connecting' && direction !== 'outgoing');
     const active = owner && accepted && video?.available && (video.connected || video.reconnecting) && !video.failed && video.stream > 0;
+    // Camera intent is scoped to the owned call: it survives a new
+    // kiosk stream ID, but not ownership loss, hangup, or explicit off.
+    const cameraIntent = active && this.session?.call === call &&
+      !!(this.session.capture || this.session.wasCapturing);
     if (this.session && (!active || this.session.call !== call || this.session.stream !== video.stream)) this.close();
     if (active) {
       if (!this.session) {
-        this.session = {call, stream:video.stream, lastKeyRequest:-Infinity, lastFrame:0};
+        this.session = {call, stream:video.stream, lastKeyRequest:-Infinity, lastFrame:0, wasCapturing:cameraIntent};
         if (this.canReceive() || this.canSend()) this.openMedia(this.session);
       }
       const s = this.session;
@@ -139,7 +143,7 @@ class IntercomVideo {
             s.attempts = 0;
             this.paint();
             this.card._startRequestedVideo();
-            if (s.wasCapturing) { s.wasCapturing = false; this.startCamera(); }
+            if (s.wasCapturing) this.startCamera();  // Intent clears once capture runs.
           } else if (type === 'key' && s.capture) {
             s.capture.waitForKey = s.capture.forceKey = true;
           }
@@ -157,7 +161,7 @@ class IntercomVideo {
     if (this.session !== s || s.retryTimer) return;
     // A dropped browser socket or tab refresh rejoins with a fresh
     // one-use ticket; only bounded retries make the failure terminal.
-    s.wasCapturing = !!s.capture;
+    s.wasCapturing = s.wasCapturing || !!s.capture;
     this.closeMedia(s);
     this.stopCamera(s, false);
     this.resetDecoder(s);
@@ -310,6 +314,7 @@ class IntercomVideo {
       capture.encoder.configure(config);
       s.media.send(JSON.stringify({type:'camera',on:true}));
       capture.sentCameraOn = true;
+      s.wasCapturing = false;
       clearTimeout(capture.deadline);
       capture.timer = setInterval(() => this.encode(s, capture), 1000 / VIDEO_FPS);
       this.encode(s, capture);
@@ -360,6 +365,7 @@ class IntercomVideo {
   }
 
   stopCamera(s, notify) {
+    if (notify) s.wasCapturing = false;  // Explicit off / camera failure.
     const capture = s.capture;
     if (!capture) return;
     s.capture = null;

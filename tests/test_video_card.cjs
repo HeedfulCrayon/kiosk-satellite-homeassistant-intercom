@@ -213,9 +213,24 @@ const { JSDOM } = require('jsdom');
   click('Turn camera on'); await tick();
   connection.dispatchEvent(new w.Event('disconnected'));
   assert.equal(streams[2].stopped,true,'transport loss closes the hardware camera');
+  // Same-page HA reconnect: the handoff snapshot reuses the call ID and
+  // must reopen video with a fresh ticket, exactly once.
+  const socketsBeforeReconnect = sockets.length;
   send('in_call',{video,owner:true});
-  outgoing.deliver(packet());
-  assert.equal(decoders.length,1,'a stale snapshot after disconnection cannot reopen video for that call');
+  send('in_call',{video,owner:true});
+  await until(()=>sockets.length === socketsBeforeReconnect+1);
+  await tick();
+  assert.equal(sockets.length,socketsBeforeReconnect+1,'reconnect opens exactly one media socket');
+  const reconnected = sockets.at(-1);
+  assert.notEqual(reconnected.protocols[1], outgoing.protocols[1], 'reconnect uses a fresh one-use ticket');
+  reconnected.deliver('{"type":"ready"}'); await tick(); await tick();
+  assert.equal(streams.length,4,'camera intent survives transport loss and restarts');
+  // Explicit hangup still suppresses video for that call ID.
+  click('Hang up'); await tick(); await tick();
+  const socketsAfterHangup = sockets.length;
+  send('in_call',{video,owner:true}); await tick(); await tick();
+  assert.equal(sockets.length,socketsAfterHangup,'explicit hangup suppresses video reopening');
+  event({type:'state',state:'idle',kiosks});
 
   let lateTicket;
   card._hass.callWS = msg => msg.action === 'open' && msg.call_id === 'replaced'
@@ -230,7 +245,7 @@ const { JSDOM } = require('jsdom');
   current.deliver('{"type":"ready"}');
   click('Turn camera on'); await tick();
   current.close();
-  assert.equal(streams[3].stopped,true,'raw media loss stops capture without ending the call');
+  assert.equal(streams[4].stopped,true,'raw media loss stops capture without ending the call');
   assert(buttons().some(button => button.textContent === 'Hang up'));
   assert.match(card.shadowRoot.textContent,/Reconnecting video/,'browser drop shows reconnecting, not terminal failure');
   // Bounded reopen with a fresh ticket rejoins the same call.
@@ -265,6 +280,32 @@ const { JSDOM } = require('jsdom');
   await until(()=>sockets.length === previousSockets+6);
   sockets.at(-1).deliver('{"type":"ready"}'); await tick(); await tick();
   assert(streams.length > streamsOn, 'camera intent carries to new stream ID');
+  // Hiding the tab stops camera capture without hanging up; returning
+  // resumes it. Explicit camera-off stays off across hide/show.
+  let hidden = false;
+  Object.defineProperty(w.document, 'hidden', {configurable:true, get:() => hidden});
+  const hideSocket = sockets.at(-1);
+  const streamsBeforeHide = streams.length;
+  hidden = true;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  await tick();
+  assert.equal(streams.at(-1).stopped,true,'hiding stops the camera track');
+  assert.equal(hideSocket.sent.at(-1),JSON.stringify({type:'camera',on:false}),'hiding notifies camera-off');
+  assert(!calls.some(msg => msg.action === 'hangup' && msg.call_id === 'current'),'hiding does not hang up');
+  hidden = false;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  await tick(); await tick();
+  assert(streams.length > streamsBeforeHide,'returning resumes the camera');
+  assert.equal(hideSocket.sent.filter(data => data === JSON.stringify({type:'camera',on:true})).length >= 1,true,
+    'returning notifies camera-on');
+  click('Turn camera off'); await tick();
+  const streamsExplicitOff = streams.length;
+  hidden = true;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  hidden = false;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  await tick(); await tick();
+  assert.equal(streams.length,streamsExplicitOff,'explicit camera-off stays off across hide/show');
   card.remove();
   w.close();
   console.log('Video card simulation passed: roster, incoming privacy, H.264 decode/encode, PTT, permissions and camera cleanup');

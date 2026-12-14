@@ -802,3 +802,60 @@ async def test_reply_to_announcement_calls_the_kiosk_back(outgoing_env):
     assert bridge.snapshot()['state'] == 'calling'
     assert bridge.call.owner is owner
     assert notes == ['announce-1']
+
+
+def _lifecycle(events):
+    from custom_components.kiosk_phone_intercom.call_state import CallStateTracker
+    tracker = CallStateTracker({'state': 'idle'})
+    fired = []
+    for event, _ in events:
+        if event.get('type') == 'state':
+            fired.extend(name for name, _ in tracker.update(event))
+    return fired
+
+
+async def test_outgoing_decline_and_missed_report_specific_events(outgoing_env):
+    bridge, _, peer, state, client, received, actions, events = outgoing_env
+    await bridge.place_call(object(), 'living-room')
+    assert (await answer(bridge, bridge.call.call_id, client, 'decline')).status == 200
+    assert bridge.snapshot()['outcome'] == 'declined'
+    assert _lifecycle(events) == ['declined']
+
+    events.clear()
+    await bridge.place_call(object(), 'living-room')
+    assert (await answer(bridge, bridge.call.call_id, client, 'missed')).status == 200
+    assert bridge.snapshot()['outcome'] == 'missed'
+    assert _lifecycle(events) == ['missed']
+
+
+async def test_outgoing_no_answer_timeout_reports_missed(outgoing_env):
+    bridge, _, peer, state, client, received, actions, events = outgoing_env
+    await bridge.place_call(object(), 'living-room')
+    await bridge._expire(bridge.call, .001, 'cancel')
+    assert bridge.snapshot()['outcome'] == 'missed'
+    assert _lifecycle(events) == ['missed']
+
+
+async def test_outgoing_announcement_with_no_listeners_emits_nothing(outgoing_env):
+    bridge, _, peer, state, client, received, actions, events = outgoing_env
+    state['invite_status'] = 'busy'
+    with pytest.raises(ValueError, match='No devices accepted'):
+        await bridge.place_broadcast(object())
+    assert bridge.snapshot()['state'] == 'idle'
+    assert bridge.snapshot()['outcome'] == 'announcement_not_connected'
+    assert _lifecycle(events) == []
+
+
+async def test_outgoing_announcement_lifecycle_on_first_listener(outgoing_env):
+    bridge, _, peer, state, client, received, actions, events = outgoing_env
+    state['invite_status'] = 'listening'
+    owner = object()
+    await bridge.place_broadcast(owner)
+    assert bridge.snapshot()['announcement_started'] is True
+    await bridge.end(owner=owner)
+    # Broadcast cleanup finishes asynchronously; wait for idle publish.
+    async with asyncio.timeout(2):
+        while bridge.snapshot()['state'] != 'idle':
+            await asyncio.sleep(.001)
+    assert bridge.snapshot()['outcome'] == 'announcement_ended'
+    assert _lifecycle(events) == ['announcement_started', 'announcement_ended']

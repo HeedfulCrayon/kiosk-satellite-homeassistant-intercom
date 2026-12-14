@@ -66,7 +66,7 @@ async def test_multiple_phones_route_independently_and_enforce_authorization(env
     await ws_action.__wrapped__(hass, conn, {'id': 3, 'entry_id': 'second', 'action': 'answer', 'call_id': 'incoming'})
     second_bridge.answer.assert_awaited_once_with(conn, call_id='incoming')
     await ws_action.__wrapped__(hass, conn, {'id': 8, 'entry_id': 'second', 'action': 'decline', 'call_id': 'incoming'})
-    second_bridge.end.assert_awaited_once_with(owner=conn, call_id='incoming')
+    second_bridge.end.assert_awaited_once_with(owner=conn, call_id='incoming', outcome='declined')
     first_bridge.answer.assert_not_awaited()
     conn.subscriptions[1]()
     assert conn not in first['subscribers'] and conn in second['subscribers']

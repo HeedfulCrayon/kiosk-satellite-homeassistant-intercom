@@ -12,12 +12,17 @@ from custom_components.kiosk_phone_intercom.sensor import CallStateSensor
 def snap(state, **kw):
     base = {'state': state, 'caller': 'Kitchen', 'caller_id': 'kiosk123',
             'call_id': 'call1', 'kind': 'call', 'direction': 'incoming',
-            'reason': ''}
+            'reason': '', 'outcome': ''}
     base.update(kw)
     return base
 
 
-IDLE = {'state': 'idle', 'caller': '', 'caller_id': '', 'call_id': '', 'reason': ''}
+def idle(outcome='ended', reason='Call ended'):
+    return {'state': 'idle', 'caller': '', 'caller_id': '', 'call_id': '',
+            'reason': reason, 'outcome': outcome}
+
+
+IDLE = idle(outcome='', reason='')
 
 
 def entity_for(cls):
@@ -39,20 +44,37 @@ def test_incoming_ring_answer_end():
     assert [e for e, _ in tracker.update(snap('ringing'))] == ['ringing']
     assert [e for e, _ in tracker.update(snap('connecting'))] == ['answered']
     assert tracker.update(snap('in_call')) == []
-    events = tracker.update({**IDLE, 'reason': 'Call ended'})
+    events = tracker.update(idle())
     assert [e for e, _ in events] == ['ended']
-    assert events[0][1]['caller'] == 'Kitchen'
-    assert tracker.attributes()['last_caller'] == 'Kitchen'
-    assert tracker.attributes()['last_ended_at'] is not None
+    # Caller identity is never published on the entities.
+    assert 'caller' not in events[0][1] and 'caller_id' not in events[0][1]
+    attrs = tracker.attributes()
+    assert not any('caller' in key for key in attrs)
+    assert attrs['last_outcome'] == 'ended'
+    assert attrs['last_ended_at'] is not None
 
 
-def test_declined_and_missed():
+def test_declined_and_missed_use_structured_outcome():
     tracker = CallStateTracker(IDLE)
     tracker.update(snap('ringing'))
-    assert [e for e, _ in tracker.update({**IDLE, 'reason': 'Call declined'})] == ['declined']
+    events = tracker.update(idle('declined', 'Call declined'))
+    assert [e for e, _ in events] == ['declined']
     tracker.update(snap('ringing', call_id='call2'))
-    assert [e for e, _ in tracker.update({**IDLE, 'reason': 'No answer'})] == ['missed']
+    events = tracker.update(idle('missed', 'No answer'))
+    assert [e for e, _ in events] == ['missed']
     assert tracker.attributes()['last_reason'] == 'No answer'
+    assert tracker.attributes()['last_outcome'] == 'missed'
+
+
+def test_outgoing_declined_and_missed_from_calling():
+    # Refusal/no-answer while dialing must not collapse to generic ended.
+    tracker = CallStateTracker(IDLE)
+    assert tracker.update(snap('calling', direction='outgoing')) == []
+    events = tracker.update(idle('declined', 'Call declined'))
+    assert [e for e, _ in events] == ['declined']
+    tracker.update(snap('calling', direction='outgoing', call_id='call2'))
+    events = tracker.update(idle('missed', 'No answer'))
+    assert [e for e, _ in events] == ['missed']
 
 
 def test_outgoing_call_and_broadcast():
@@ -60,13 +82,46 @@ def test_outgoing_call_and_broadcast():
     assert tracker.update(snap('calling', direction='outgoing', caller='')) == []
     events = tracker.update(snap('in_call', direction='outgoing'))
     assert [e for e, _ in events] == ['connected']
-    tracker.update(IDLE)
-    events = tracker.update(snap('listening', kind='broadcast'))
+    tracker.update(idle())
+    # Incoming announcement: started only once the audio socket connects.
+    assert tracker.update(snap('listening', kind='broadcast')) == []
+    events = tracker.update(snap('listening', kind='broadcast',
+                                 announcement_started=True))
     assert [e for e, _ in events] == ['announcement_started']
-    events = tracker.update({**IDLE, 'reason': 'Announcement ended'})
+    events = tracker.update(idle('announcement_ended', 'Announcement ended'))
     assert [e for e, _ in events] == ['announcement_ended']
-    events = tracker.update(snap('calling', kind='broadcast', direction='outgoing'))
+
+
+def test_outgoing_announcement_without_listeners_emits_nothing():
+    tracker = CallStateTracker(IDLE)
+    assert tracker.update(snap('calling', kind='broadcast',
+                               direction='outgoing')) == []
+    assert tracker.update(snap('connecting', kind='broadcast',
+                               direction='outgoing')) == []
+    events = tracker.update(idle('announcement_not_connected',
+                                 'No devices accepted the announcement'))
+    assert events == []
+    assert tracker.attributes()['last_outcome'] == 'announcement_not_connected'
+
+
+def test_outgoing_announcement_starts_on_first_listener():
+    tracker = CallStateTracker(IDLE)
+    assert tracker.update(snap('calling', kind='broadcast',
+                               direction='outgoing')) == []
+    events = tracker.update(snap('in_call', kind='broadcast',
+                                 direction='outgoing',
+                                 announcement_started=True))
     assert [e for e, _ in events] == ['announcement_started']
+    # Recipients dropping/rejoining does not re-fire started.
+    assert tracker.update(snap('connecting', kind='broadcast',
+                               direction='outgoing',
+                               announcement_started=True)) == []
+    events = tracker.update(snap('ending', kind='broadcast',
+                                 direction='outgoing',
+                                 announcement_started=True))
+    assert events == []
+    events = tracker.update(idle('announcement_ended', 'Announcement ended'))
+    assert [e for e, _ in events] == ['announcement_ended']
 
 
 def test_dnd_refusal_never_rings():
@@ -85,26 +140,29 @@ def test_binary_sensors_and_sensor_follow_snapshots():
         feed(entity, snap('ringing'))
     assert ringing.is_on and not in_call.is_on
     assert sensor.native_value == 'ringing'
-    assert sensor.extra_state_attributes['caller'] == 'Kitchen'
+    for entity in (ringing, in_call, sensor):
+        attrs = entity.extra_state_attributes
+        assert not any('caller' in key for key in attrs), attrs
+    assert sensor.extra_state_attributes['direction'] == 'incoming'
     for entity in (ringing, in_call, sensor):
         feed(entity, snap('in_call'))
     assert not ringing.is_on and in_call.is_on
     assert sensor.native_value == 'in_call'
     for entity in (ringing, in_call, sensor):
-        feed(entity, {**IDLE, 'reason': 'Call ended'})
+        feed(entity, idle())
     assert not ringing.is_on and not in_call.is_on
     assert sensor.native_value == 'idle'
-    assert sensor.extra_state_attributes['last_caller'] == 'Kitchen'
+    assert sensor.extra_state_attributes['last_outcome'] == 'ended'
 
 
 def test_event_entity_fires_lifecycle():
     entity = entity_for(CallEventEntity)
     fired = []
     entity._trigger_event = lambda event_type, attrs=None: fired.append((event_type, attrs))
-    feed(entity, snap('ringing'), snap('connecting'), snap('in_call'),
-         {**IDLE, 'reason': 'Call ended'})
+    feed(entity, snap('ringing'), snap('connecting'), snap('in_call'), idle())
     assert [event for event, _ in fired] == ['ringing', 'answered', 'ended']
-    assert fired[0][1]['caller_id'] == 'kiosk123'
+    assert all('caller' not in attrs and 'caller_id' not in attrs
+               for _, attrs in fired)
 
 
 def test_unique_ids_and_device():

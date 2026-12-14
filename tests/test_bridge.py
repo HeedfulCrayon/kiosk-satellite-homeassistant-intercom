@@ -482,3 +482,63 @@ async def test_reply_is_only_for_an_announcement(setup_peer):
     with pytest.raises(ValueError, match='No announcement to reply to'):
         await bridge.reply(object(), call_id='call1')
     assert bridge.call.state == 'ringing' and signals == []
+
+
+def _lifecycle(events):
+    from custom_components.kiosk_phone_intercom.call_state import CallStateTracker
+    tracker = CallStateTracker({'state': 'idle'})
+    fired = []
+    for event, _ in events:
+        if event.get('type') == 'state':
+            fired.extend(name for name, _ in tracker.update(event))
+    return fired
+
+
+async def test_local_decline_while_ringing_reports_declined(setup_peer):
+    # Dashboard/Companion Decline land in Bridge.end() while ringing.
+    bridge, base, port, signals, events, _, client = setup_peer
+    await invite(client, base, port)
+    await bridge.end(owner=object(), outcome='declined')
+    assert bridge.snapshot()['outcome'] == 'declined'
+    assert _lifecycle(events) == ['ringing', 'declined']
+
+
+async def test_ring_timeout_reports_missed(setup_peer):
+    bridge, base, port, signals, events, _, client = setup_peer
+    await invite(client, base, port)
+    await bridge._expire(bridge.call, .001, 'missed')
+    assert bridge.snapshot()['outcome'] == 'missed'
+    assert _lifecycle(events) == ['ringing', 'missed']
+
+
+async def test_peer_cancel_while_ringing_is_not_a_decline(setup_peer):
+    bridge, base, port, signals, events, _, client = setup_peer
+    await invite(client, base, port)
+    cancel = await client.post(base + '/api/intercom/call/call1',
+                               json={'action': 'cancel'},
+                               headers={'Authorization': 'Bearer ' + token('call1')})
+    assert cancel.status == 200
+    assert bridge.snapshot()['outcome'] == 'ended'
+    assert _lifecycle(events) == ['ringing', 'ended']
+
+
+async def test_announcement_without_audio_socket_emits_no_lifecycle(setup_peer):
+    bridge, base, port, signals, events, _, client = setup_peer
+    await invite(client, base, port, call='announce-1', kind='broadcast')
+    assert bridge.snapshot()['announcement_started'] is False
+    await bridge.end(notify_peer=True)
+    assert bridge.snapshot()['outcome'] == 'announcement_not_connected'
+    assert _lifecycle(events) == []
+
+
+async def test_announcement_lifecycle_starts_when_socket_connects(setup_peer):
+    bridge, base, port, signals, events, _, client = setup_peer
+    await invite(client, base, port, call='announce-1', kind='broadcast')
+    async with client.ws_connect(base.replace('http:', 'ws:') + '/api/intercom/audio/announce-1',
+                                  params={'token': token('announce-1')}) as ws:
+        assert await ws.receive_json() == {'type': 'talk', 'on': False}
+        assert bridge.snapshot()['announcement_started'] is True
+        await ws.send_json({'type': 'end'})
+        await asyncio.wait_for(ws.receive(), 2)
+    assert bridge.snapshot()['outcome'] == 'announcement_ended'
+    assert _lifecycle(events) == ['announcement_started', 'announcement_ended']

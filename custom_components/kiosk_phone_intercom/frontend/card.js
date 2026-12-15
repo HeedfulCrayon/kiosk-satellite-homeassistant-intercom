@@ -298,7 +298,13 @@ class IntercomVideo {
       const media = await navigator.mediaDevices.getUserMedia({audio:false, video:{
         facingMode:'user', width:{ideal:640, max:1280}, height:{ideal:480, max:1280}, frameRate:{ideal:VIDEO_FPS, max:VIDEO_FPS},
       }});
-      if (!current()) { media.getTracks().forEach(track => track.stop()); return; }
+      if (!current() || document.hidden) {
+        // A grant that resolves after hiding/transport loss must not
+        // leave the camera hardware live; intent resumes on return.
+        media.getTracks().forEach(track => track.stop());
+        if (current()) { s.wasCapturing = true; this.stopCamera(s, true, false); }
+        return;
+      }
       capture.media = media;
       capture.deadline = setTimeout(() => this.cameraFailed(s, capture), 7000);
       for (const track of media.getTracks()) track.addEventListener('ended', () => this.cameraFailed(s, capture), {once:true});
@@ -306,6 +312,7 @@ class IntercomVideo {
       this.preview.hidden = false;
       await this.preview.play();
       if (!current()) return;
+      if (document.hidden) { s.wasCapturing = true; this.stopCamera(s, true, false); return; }
       const width = this.preview.videoWidth, height = this.preview.videoHeight;
       if (!width || !height) throw new Error('No camera picture');
       const scale = Math.min(1, 640 / Math.max(width, height));
@@ -318,6 +325,7 @@ class IntercomVideo {
         bitrate:600000, framerate:VIDEO_FPS, latencyMode:'realtime', avc:{format:'annexb'}};
       if (!(await VideoEncoder.isConfigSupported(config)).supported) throw new Error('No H.264 encoder');
       if (!current()) return;
+      if (document.hidden) { s.wasCapturing = true; this.stopCamera(s, true, false); return; }
       capture.encoder = new VideoEncoder({
         output: chunk => this.sendChunk(s, capture, chunk),
         error: () => this.cameraFailed(s, capture),
@@ -655,6 +663,10 @@ class KioskPhoneIntercomCard extends HTMLElement {
     // Only an explicit hangup suppresses video for this call ID.
     // Transport loss / card removal preserves camera and dial intent
     // so the same call can reopen video after handoff/reconnect.
+    // Intent lives on this card element only: if Lovelace replaces
+    // the element during a same-page reconnect, the replacement card
+    // starts with a clean camera-off state and the user taps
+    // "Turn camera on" to restart it (documented in the README).
     if (suppress) {
       this._closedVideoCall = this._callId;
       this._cameraIntentCall = '';
@@ -668,9 +680,14 @@ class KioskPhoneIntercomCard extends HTMLElement {
   }
   _suspendMicrophone() {
     const audio = this._audio;
-    if (!audio || audio.micStopped || this._announcementHold?.audio === audio) return;
-    audio.micStopped = true;
+    if (audio && this._announcementHold?.audio === audio) return;
+    // Invalidate any pending microphone grant: hiding or losing
+    // transport while getUserMedia is deferred must release the
+    // late track instead of installing live capture.
+    this._audioGeneration++;
     if (this._callId) this._audioResumeNeeded = this._callId;
+    if (!audio || audio.micStopped) return;
+    audio.micStopped = true;
     audio.stream?.getTracks().forEach(track => track.stop());
     if (audio.processor) { audio.processor.onaudioprocess = null; audio.processor.disconnect(); audio.processor = null; }
     audio.source?.disconnect(); audio.source = null;
@@ -696,9 +713,13 @@ class KioskPhoneIntercomCard extends HTMLElement {
       if (this._state === 'in_call' && this._callId === callId && !this._pttMode()) this._setTalking(true);
       this._render();
     }).catch(error => {
+      // A grant invalidated by hiding is not a failure: returning to
+      // the tab reacquires. Playback stays available either way.
+      if (document.hidden) { this._audioResumeNeeded = callId; return; }
       if (this._callId === callId && ['calling', 'connecting', 'in_call'].includes(this._state)) {
         this._audioResumeFailedFor = callId;
         this._showError(error, 'Could not resume microphone: {error}');
+        if (!this._talking) this._render();
       }
     }).finally(() => { this._audioResume = null; });
   }
@@ -898,6 +919,15 @@ class KioskPhoneIntercomCard extends HTMLElement {
       add(this._t('Reply'), () => this._reply());
     }
     const canControlCall = !this._sendingAnnouncement || this._announcementOwner;
+    if (this._state === 'in_call' && canControlCall && !this._sendingAnnouncement &&
+        this._audio?.ctx && this._audio.ctx.state !== 'running') {
+      // Playback-only unlock after a reclaim/reload where autoplay
+      // blocked the context; does not touch the microphone.
+      add(this._t('Enable call audio'), () => {
+        this._audio?.ctx?.resume().catch(() => {});
+        this._render();
+      }, 'enable-audio');
+    }
     if (this._state === 'in_call' && canControlCall) {
       if (!this._sendingAnnouncement) add(this._mode === 'ptt' ? this._t('Switch to hands-free') : this._t('Switch to push-to-talk'), () => {
         this._setTalking(false);
@@ -1049,10 +1079,22 @@ class KioskPhoneIntercomCard extends HTMLElement {
     this._replying = true;
     this._busy = true; this._error = ''; this._render();
     try {
-      await this._prepareAudio('listening', callId);
+      const micError = await this._prepareListenOnly('listening', callId);
       await this._hass.callWS({type:'kiosk_phone_intercom/action', ...this._target(), action:'reply', call_id:callId});
+      if (micError) this._setError(micError, 'Microphone unavailable, you can still listen: {error}');
     } catch(e) { this._setError(e); this._closeAudio(); }
     finally { this._replying = false; this._busy = false; this._render(); }
+  }
+  async _prepareListenOnly(expectedState, callId) {
+    // Microphone denial must not block answering/listening: the
+    // playback context is already running, so proceed listen-only
+    // and let push-to-talk retry the microphone later.
+    try { await this._prepareAudio(expectedState, callId); return null; }
+    catch (error) {
+      if (!error.playbackReady) throw error;
+      this._audioResumeFailedFor = callId;
+      return error;
+    }
   }
   async _ensurePlayback(gesture = false, replay = null) {
     if (!(this._state === 'listening' && this._live) && !(gesture && this._state === 'idle' && !this._drainingAudio)) return;
@@ -1105,8 +1147,9 @@ class KioskPhoneIntercomCard extends HTMLElement {
     const callId = this._callId;
     this._busy = true; this._error = ''; this._render();
     try {
-      await this._prepareAudio('ringing', callId);
+      const micError = await this._prepareListenOnly('ringing', callId);
       await this._hass.callWS({type:'kiosk_phone_intercom/action', ...this._target(), action:'answer', call_id:callId});
+      if (micError) this._setError(micError, 'Microphone unavailable, you can still listen: {error}');
     } catch(e) { this._setError(e); this._closeAudio(); }
     finally { this._busy = false; this._render(); }
   }
@@ -1115,19 +1158,44 @@ class KioskPhoneIntercomCard extends HTMLElement {
     this._closeAudio();
     const generation = ++this._audioGeneration;
     const stillCurrent = () => this.isConnected && this._callId === callId &&
-      this._audioGeneration === generation && (this._state === expectedState ||
+      this._audioGeneration === generation && !document.hidden && (this._state === expectedState ||
         (resume && this._kind !== 'broadcast' && this._videoOwner &&
           ['calling', 'connecting', 'in_call'].includes(this._state)));
-    const stream = await this._getMicrophone();
-    if (!stillCurrent()) { stream.getTracks().forEach(t => t.stop()); throw new Error('Call state changed. Please try again.'); }
-    this._audio = {stream};
+    // Playback first, independent of the microphone: if permission
+    // is denied the user can still hear the call. Creating the
+    // context synchronously also keeps the tap's autoplay gesture.
     const ctx = new AudioContext();
-    this._audio.ctx = ctx;
+    const audio = {ctx, stream:{getTracks() { return []; }}, micStopped:true};
+    this._audio = audio;
     this._inflight = 0; this._audioQueue = [];
     this._metrics = {rtt: null, micDrops: 0, playbackRestarts: 0, playbackDrops: 0}; this._lastMetricUpdate = 0;
-    await ctx.resume();
-    if (!stillCurrent()) throw new Error('Call state changed. Please try again.');
-    this._connectMicrophone(this._audio);
+    ctx.onstatechange = () => {
+      if (this._audio !== audio || ctx.state !== 'running') return;
+      this._flushPendingPlayback();
+      if (!this._talking && ['calling', 'connecting', 'in_call'].includes(this._state)) this._render();
+    };
+    ctx.resume().catch(() => {});
+    const abandon = () => {
+      if (this._audio === audio) { this._audio = null; ctx.onstatechange = null; ctx.close().catch(() => {}); }
+    };
+    let stream;
+    try {
+      stream = await this._getMicrophone();
+    } catch (error) {
+      if (!stillCurrent()) { abandon(); throw new Error('Call state changed. Please try again.'); }
+      error.playbackReady = true;  // Listen-only; caller surfaces this.
+      throw error;
+    }
+    if (!stillCurrent()) {
+      // Hidden, disconnected, or superseded while the grant was
+      // pending: release the late track, never install live capture.
+      stream.getTracks().forEach(t => t.stop());
+      abandon();
+      throw new Error('Call state changed. Please try again.');
+    }
+    audio.stream = stream;
+    audio.micStopped = false;
+    this._connectMicrophone(audio);
   }
   _getMicrophone() {
     return navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}});
@@ -1142,12 +1210,13 @@ class KioskPhoneIntercomCard extends HTMLElement {
     try {
       this._checkAnnouncementMicrophone();
       const stream = await this._getMicrophone();
-      if (this._announcementHold !== hold) { stream.getTracks().forEach(track => track.stop()); return; }
+      if (this._announcementHold !== hold || document.hidden) { stream.getTracks().forEach(track => track.stop()); return; }
       const audio = {stream};
       hold.audio = this._audio = audio;
       audio.ctx = new AudioContext();
       await audio.ctx.resume();
       if (this._announcementHold !== hold) return;
+      if (document.hidden) { this._setTalking(false); return; }
       this._connectMicrophone(audio);
       this._error = '';
       this.shadowRoot.querySelector('.error').textContent = this._errorText();
@@ -1340,6 +1409,14 @@ class KioskPhoneIntercomCard extends HTMLElement {
       if (this._pendingPlayback.length === 8) this._pendingPlayback.shift();
       this._pendingPlayback.push(encoded);
       this._ensurePlayback();
+      return;
+    }
+    if (!saved && this._state === 'in_call' && this._audio?.ctx && this._audio.ctx.state !== 'running') {
+      // Autoplay-blocked playback after a reclaim: keep the latest
+      // frames for the Enable call audio gesture instead of
+      // scheduling them into a suspended context.
+      if (this._pendingPlayback.length === 8) this._pendingPlayback.shift();
+      this._pendingPlayback.push(encoded);
       return;
     }
     const ctx = this._audio?.ctx;

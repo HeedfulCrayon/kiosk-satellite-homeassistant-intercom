@@ -306,6 +306,24 @@ const { JSDOM } = require('jsdom');
   w.document.dispatchEvent(new w.Event('visibilitychange'));
   await tick(); await tick();
   assert.equal(streams.length,streamsExplicitOff,'explicit camera-off stays off across hide/show');
+  // A camera grant deferred until after hiding is released, and
+  // returning resumes capture from the preserved intent.
+  let resolveLateCamera;
+  w.navigator.mediaDevices.getUserMedia = () => new Promise(resolve => { resolveLateCamera = resolve; });
+  click('Turn camera on');
+  hidden = true;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  const lateStream = await camera();
+  resolveLateCamera(lateStream); await tick(); await tick();
+  assert.equal(lateStream.getTracks()[0].stopped,true,'late camera grant is released while hidden');
+  assert.equal(card._video.session.capture, null, 'no live camera capture while hidden');
+  w.navigator.mediaDevices.getUserMedia = camera;
+  const streamsBeforeReturn = streams.length;
+  hidden = false;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  await tick(); await tick();
+  assert(streams.length > streamsBeforeReturn,'returning resumes camera after late grant');
+  click('Turn camera off'); await tick();
   card.remove();
   w.close();
   console.log('Video card simulation passed: roster, incoming privacy, H.264 decode/encode, PTT, permissions and camera cleanup');

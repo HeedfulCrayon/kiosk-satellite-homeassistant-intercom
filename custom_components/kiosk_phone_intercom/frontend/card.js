@@ -708,20 +708,33 @@ class KioskPhoneIntercomCard extends HTMLElement {
     // owner snapshot alone must not grab the microphone.
     if (!this._audio?.micStopped && this._audioResumeNeeded !== this._callId) return;
     const callId = this._callId;
+    let retryAfterInvalidation = false;
     this._audioResume = this._prepareAudio(this._state, callId, true).then(() => {
       if (this._audioResumeNeeded === callId) this._audioResumeNeeded = '';
       if (this._state === 'in_call' && this._callId === callId && !this._pttMode()) this._setTalking(true);
       this._render();
     }).catch(error => {
-      // A grant invalidated by hiding is not a failure: returning to
-      // the tab reacquires. Playback stays available either way.
+      // A grant invalidated by hiding/transport loss is not a
+      // denial, even if the user returns before it settles: keep
+      // playback, don't mark the call failed, and start one fresh
+      // capture attempt once the canceled request clears (below).
+      if (error.invalidated) {
+        if (this._callId === callId) {
+          this._audioResumeNeeded = callId;
+          retryAfterInvalidation = !document.hidden;
+        }
+        return;
+      }
       if (document.hidden) { this._audioResumeNeeded = callId; return; }
       if (this._callId === callId && ['calling', 'connecting', 'in_call'].includes(this._state)) {
         this._audioResumeFailedFor = callId;
         this._showError(error, 'Could not resume microphone: {error}');
         if (!this._talking) this._render();
       }
-    }).finally(() => { this._audioResume = null; });
+    }).finally(() => {
+      this._audioResume = null;
+      if (retryAfterInvalidation) this._ensureCallAudio();
+    });
   }
   _render(focus = this.shadowRoot.activeElement?.dataset) {
     if (this._savedReplay) this._savedReplay.button = null;
@@ -1154,7 +1167,11 @@ class KioskPhoneIntercomCard extends HTMLElement {
     finally { this._busy = false; this._render(); }
   }
   async _prepareAudio(expectedState, callId = this._callId, resume = false) {
-    if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) throw new Error('Microphone requires a secure HTTPS connection.');
+    // Capture still requires a secure context, but a missing
+    // microphone API in a secure context is a listen-only condition
+    // (handled below once playback exists), not a hard failure.
+    if (!window.isSecureContext) throw new Error('Microphone requires a secure HTTPS connection.');
+    if (typeof AudioContext !== 'function') throw new Error('This browser does not support microphone capture.');
     this._closeAudio();
     const generation = ++this._audioGeneration;
     const stillCurrent = () => this.isConnected && this._callId === callId &&
@@ -1178,11 +1195,29 @@ class KioskPhoneIntercomCard extends HTMLElement {
     const abandon = () => {
       if (this._audio === audio) { this._audio = null; ctx.onstatechange = null; ctx.close().catch(() => {}); }
     };
+    // Invalidation (hide/transport loss while the grant was pending)
+    // is distinct from denial: playback for the same still-owned
+    // call stays up, and the caller may retry capture once this
+    // request settles. Only a call that ended or was replaced
+    // abandons the playback context.
+    const sameCall = () => this._audio === audio && this.isConnected &&
+      this._callId === callId && this._state !== 'idle';
+    const invalidated = () => {
+      const error = new Error('Call state changed. Please try again.');
+      error.invalidated = true;
+      // Listen-only continuation is only safe for the same call;
+      // a replaced/ended call must not be answered on its behalf.
+      error.playbackReady = sameCall();
+      return error;
+    };
     let stream;
     try {
+      if (typeof navigator.mediaDevices?.getUserMedia !== 'function') {
+        throw new Error('This browser does not support microphone capture.');
+      }
       stream = await this._getMicrophone();
     } catch (error) {
-      if (!stillCurrent()) { abandon(); throw new Error('Call state changed. Please try again.'); }
+      if (!stillCurrent()) { if (!sameCall()) abandon(); throw invalidated(); }
       error.playbackReady = true;  // Listen-only; caller surfaces this.
       throw error;
     }
@@ -1190,8 +1225,8 @@ class KioskPhoneIntercomCard extends HTMLElement {
       // Hidden, disconnected, or superseded while the grant was
       // pending: release the late track, never install live capture.
       stream.getTracks().forEach(t => t.stop());
-      abandon();
-      throw new Error('Call state changed. Please try again.');
+      if (!sameCall()) abandon();
+      throw invalidated();
     }
     audio.stream = stream;
     audio.micStopped = false;

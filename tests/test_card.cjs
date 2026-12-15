@@ -809,7 +809,8 @@ const { JSDOM } = require('jsdom');
   grantResolve({getTracks: () => [{stop() { lateTrackStopped = true; }}]});
   await tick(); await tick();
   assert.equal(lateTrackStopped, true, 'late microphone grant is released while hidden');
-  assert.equal(card._audio, null, 'no live capture graph is installed while hidden');
+  assert.equal(card._audio?.micStopped, true, 'no live capture graph is installed while hidden');
+  assert.equal(card._audio?.ctx?.state, 'running', 'playback stays independent of the canceled capture');
   assert.equal(messages.filter(m => m.action === 'hangup' && m.call_id === 'late-grant').length, 0,
     'hiding during a pending grant does not hang up');
   hidden = false;
@@ -817,6 +818,40 @@ const { JSDOM } = require('jsdom');
   await tick(); await tick();
   assert.equal(grantAsks, 2, 'returning reacquires the microphone fresh');
   assert.ok(card._audio && !card._audio.micStopped, 'microphone is live again after return');
+  [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Hang up').click();
+  await tick(); await tick();
+  onEvent({...idle, announcements:[]});
+
+  // Returning before the invalidated grant settles must not be
+  // treated as a denial: the late track is stopped, playback stays,
+  // and one fresh capture attempt starts once the request clears.
+  let earlyGrantResolve, earlyGrantAsks = 0, earlyLateTrackStopped = false;
+  w.navigator.mediaDevices.getUserMedia = () => {
+    earlyGrantAsks++;
+    if (earlyGrantAsks > 1) return normalMicrophone();
+    return new Promise(resolve => { earlyGrantResolve = resolve; });
+  };
+  card._seenSnapshot = false;
+  onEvent({type:'state', state:'in_call', caller:'Kitchen', call_id:'late-grant-early-return', owner:true});
+  await tick();
+  hidden = true;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  hidden = false;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  await tick();
+  assert.equal(earlyGrantAsks, 1, 'no second request while the canceled grant is pending');
+  earlyGrantResolve({getTracks: () => [{stop() { earlyLateTrackStopped = true; }}]});
+  await tick(); await tick(); await tick();
+  assert.equal(earlyLateTrackStopped, true, 'late grant after early return is still released');
+  assert.equal(earlyGrantAsks, 2, 'one fresh capture attempt starts after the canceled request clears');
+  assert.ok(card._audio && !card._audio.micStopped, 'microphone is live after early-return recovery');
+  assert.equal(card._audio.ctx.state, 'running', 'playback context runs after early-return recovery');
+  assert.equal(card._audioResumeFailedFor, '', 'invalidation is not recorded as a microphone failure');
+  assert.doesNotMatch(card.shadowRoot.querySelector('.error').textContent, /Could not resume microphone/);
+  const heardEarlyReturn = playbacks;
+  onEvent({type:'audio', pcm:Buffer.from([0, 0, 0, 0]).toString('base64')});
+  await tick();
+  assert.equal(playbacks, heardEarlyReturn + 1, 'incoming audio plays after early-return recovery');
   [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Hang up').click();
   await tick(); await tick();
   onEvent({...idle, announcements:[]});
@@ -860,6 +895,36 @@ const { JSDOM } = require('jsdom');
   onEvent({type:'audio', pcm:Buffer.from([0, 0, 0, 0]).toString('base64')});
   await tick();
   assert.equal(playbacks, heardAnswerDenied + 1, 'listen-only answer hears the kiosk');
+  [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Hang up').click();
+  await tick(); await tick();
+  onEvent({...idle, announcements:[]});
+
+  // Web Audio without a microphone API is listen-only on answer and
+  // on reclaim, not a hard failure (secure context still required).
+  w.navigator.mediaDevices.getUserMedia = undefined;
+  onEvent({type:'state', state:'ringing', caller:'Kitchen', call_id:'answer-no-mic-api'});
+  await card._answer();
+  assert.equal(messages.at(-1).action, 'answer', 'missing microphone API still answers listen-only');
+  assert.match(card.shadowRoot.querySelector('.error').textContent, /Microphone unavailable, you can still listen/);
+  assert.equal(card._audio?.ctx?.state, 'running', 'playback context runs without a microphone API');
+  onEvent({type:'state', state:'in_call', caller:'Kitchen', call_id:'answer-no-mic-api', owner:true});
+  const heardNoMicApi = playbacks;
+  onEvent({type:'audio', pcm:Buffer.from([0, 0, 0, 0]).toString('base64')});
+  await tick();
+  assert.equal(playbacks, heardNoMicApi + 1, 'listen-only answer without microphone API hears the kiosk');
+  [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Hang up').click();
+  await tick(); await tick();
+  onEvent({...idle, announcements:[]});
+  card._seenSnapshot = false;
+  onEvent({type:'state', state:'in_call', caller:'Kitchen', call_id:'reclaim-no-mic-api', owner:true});
+  await tick(); await tick();
+  assert.equal(card._audio?.ctx?.state, 'running', 'reclaim without microphone API keeps playback');
+  assert.equal(card._audio.micStopped, true, 'reclaim without microphone API is listen-only');
+  assert.match(card.shadowRoot.querySelector('.error').textContent, /Could not resume microphone: This browser does not support microphone capture/);
+  const heardReclaimNoMicApi = playbacks;
+  onEvent({type:'audio', pcm:Buffer.from([0, 0, 0, 0]).toString('base64')});
+  await tick();
+  assert.equal(playbacks, heardReclaimNoMicApi + 1, 'reclaimed listen-only call hears the kiosk');
   [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Hang up').click();
   await tick(); await tick();
   onEvent({...idle, announcements:[]});

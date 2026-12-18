@@ -29,7 +29,7 @@ class IntercomVideo {
     this.preview.autoplay = true;
     this.preview.playsInline = true;
     this.preview.hidden = true;
-    document.addEventListener('visibilitychange', () => {
+    this._onVisibility = () => {
       const s = this.session;
       if (document.hidden) {
         // Stop capture while hidden without hanging up; intent is
@@ -40,14 +40,19 @@ class IntercomVideo {
         }
         return;
       }
-      if (s?.reconnecting && !s.media) {
+      if (s?.reconnecting && !s.media && !s.opening) {
         clearTimeout(s.retryTimer); s.retryTimer = null;
         this.openMedia(s);
       } else if (s?.wasCapturing && s.ready && !s.capture) {
         this.startCamera();
       }
-    });
+    };
   }
+
+  // The document listener is paired with the card lifecycle so a
+  // removed card (and this video helper) is not retained forever.
+  connect() { document.addEventListener('visibilitychange', this._onVisibility); }
+  disconnect() { document.removeEventListener('visibilitychange', this._onVisibility); }
 
   canReceive() {
     return window.isSecureContext && !!window.crypto?.subtle &&
@@ -129,15 +134,25 @@ class IntercomVideo {
   }
 
   async openMedia(s) {
-    s.openTimer = setTimeout(() => this.mediaFailed(s), 6500);
+    // Each open gets its own attempt ID: a timeout retry supersedes
+    // the previous attempt on the same session, and late digest,
+    // ticket, timer, or error continuations from a superseded
+    // attempt must not close or overwrite the working socket.
+    // A second open while one is already in flight coalesces.
+    if (s.opening && !s.openSupersede) return;
+    const attempt = s.openAttempt = (s.openAttempt || 0) + 1;
+    s.opening = attempt;
+    s.openSupersede = false;
+    const current = () => this.session === s && s.openAttempt === attempt && !s.failed;
+    s.openTimer = setTimeout(() => { if (current()) this.mediaFailed(s, attempt); }, 6500);
     try {
       // A JSON debug log only sees the digest, not the one-use media secret.
       const secret = crypto.getRandomValues(new Uint8Array(32));
       const hex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2,'0')).join('');
       const digest = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', secret)));
-      if (this.session !== s || s.failed) return;
+      if (!current()) return;
       await this.command(s, 'open', {ticket_digest:digest});
-      if (this.session !== s || s.failed) return;
+      if (!current()) return;
       const url = new URL('/api/kiosk_phone_intercom/video', window.location.href);
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = s.media = new WebSocket(url, ['kiosk-intercom-video', hex(secret)]);
@@ -162,14 +177,19 @@ class IntercomVideo {
           this.receive(s, data);
         }
       });
-      const failed = () => { if (s.media === ws) this.mediaFailed(s); };
+      const failed = () => { if (s.media === ws && s.openAttempt === attempt) this.mediaFailed(s, attempt); };
       ws.addEventListener('error', failed);
       ws.addEventListener('close', failed);
-    } catch (_) { this.mediaFailed(s); }
+    } catch (_) { if (current()) this.mediaFailed(s, attempt); }
+    finally { if (s.opening === attempt) s.opening = 0; }
   }
 
-  mediaFailed(s) {
-    if (this.session !== s || s.retryTimer) return;
+  mediaFailed(s, attempt = s.openAttempt) {
+    if (this.session !== s || s.retryTimer || attempt !== s.openAttempt) return;
+    // Invalidate the failed attempt so its late continuations are
+    // inert; the retry below is allowed to supersede it.
+    s.openAttempt = (s.openAttempt || 0) + 1;
+    s.opening = 0;
     // A dropped browser socket or tab refresh rejoins with a fresh
     // one-use ticket; only bounded retries make the failure terminal.
     s.wasCapturing = s.wasCapturing || !!s.capture;
@@ -189,7 +209,7 @@ class IntercomVideo {
     const delay = Math.min(8000, 1000 * 2 ** (s.attempts - 1));
     s.retryTimer = setTimeout(() => {
       s.retryTimer = null;
-      if (this.session === s) this.openMedia(s);
+      if (this.session === s) { s.openSupersede = true; this.openMedia(s); }
     }, delay);
   }
 
@@ -404,6 +424,7 @@ class IntercomVideo {
   close() {
     const s = this.session;
     this.session = null;
+    if (s) { s.openAttempt = (s.openAttempt || 0) + 1; s.opening = 0; }
     if (s) { clearTimeout(s.retryTimer); this.closeMedia(s); this.stopCamera(s, false); this.resetDecoder(s); }
     this.paint();
   }
@@ -538,12 +559,13 @@ class KioskPhoneIntercomCard extends HTMLElement {
     if (typeof AudioContext !== 'function') return 'This browser does not support announcement audio.';
     return '';
   }
-  connectedCallback() { document.addEventListener('visibilitychange', this._onVisibility); window.addEventListener('blur', this._onBlur); this._subscribe(); }
+  connectedCallback() { document.addEventListener('visibilitychange', this._onVisibility); this._video.connect(); window.addEventListener('blur', this._onBlur); this._subscribe(); }
   disconnectedCallback() {
     if (this._audio && this._callId) this._audioResumeNeeded = this._callId;
     this._seenSnapshot = false;
     this._clearVideo();
     document.removeEventListener('visibilitychange', this._onVisibility);
+    this._video.disconnect();
     window.removeEventListener('blur', this._onBlur);
     this._subscriptionConnection?.removeEventListener?.('disconnected', this._onTransportDisconnect);
     this._subscriptionConnection = null;
@@ -737,6 +759,16 @@ class KioskPhoneIntercomCard extends HTMLElement {
     });
   }
   _render(focus = this.shadowRoot.activeElement?.dataset) {
+    // Never replace the held push-to-talk button: removing the
+    // element that captured the pointer loses the outside release
+    // and leaves Talk transmitting. Defer until release; the
+    // button label/state still updates in place.
+    if (this._pttMode() && this._talking) {
+      this._renderPending = true;
+      this._updateTalkingButton();
+      return;
+    }
+    this._renderPending = false;
     if (this._savedReplay) this._savedReplay.button = null;
     const card = document.createElement('ha-card');
     card.innerHTML = `<style>.box{padding:20px} h2{margin:0 0 12px;font-size:1.2em} .status{margin:10px 0} .kiosk{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:8px 0}.kiosk small{display:block;opacity:.75} button{font:inherit;border:0;border-radius:8px;padding:10px 16px;margin:4px 8px 4px 0;background:var(--primary-color);color:var(--text-primary-color)} button.end{background:var(--error-color,#b3261e);color:white} button:disabled{opacity:.5} button.ptt{touch-action:none;user-select:none;-webkit-user-select:none;min-height:55px} button.ptt.active{background:var(--success-color,#16764a);color:white} .error{color:var(--error-color,#b3261e)}</style><div class="box"><h2></h2><div class="status"></div><div class="buttons"></div><div class="error"></div></div>`;
@@ -1026,6 +1058,7 @@ class KioskPhoneIntercomCard extends HTMLElement {
     if (!on) this._audioQueue.length = 0;
     this._updateTalkingButton();
     if (!on && this._languagePending) queueMicrotask(() => this._refreshLanguage());
+    if (!on && this._renderPending) queueMicrotask(() => { if (this._renderPending) this._render(); });
     const callId = this._callId;
     if (sendingAnnouncement) {
       if (on) {

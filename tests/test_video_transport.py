@@ -356,12 +356,35 @@ async def test_incoming_video_socket_replacement_mid_call(video_env):
         json={'call': call, 'kind': 'call', 'from': {'id': 'kiosk', 'port': 1234}, 'video': {'camera': True}})
     async with client.ws_connect(f'http://127.0.0.1:{bridge.port}/api/intercom/video/{call}', params={'token': token()}) as first:
         first_stream = bridge.call.video_stream
+        # Start with the phone camera on and the kiosk camera on, so
+        # replacement must resynchronize both per-link flags.
+        owner = object()
+        bridge.call.owner = owner
+        bridge.call.state = 'in_call'
+        await bridge.video_command(owner, call, first_stream, 'camera', on=True)
+        assert await asyncio.wait_for(first.receive_json(), 2) == {'type': 'camera', 'on': True}
+        await first.send_json({'type': 'camera', 'on': True})
+        for _ in range(100):
+            if bridge.call.remote_camera:
+                break
+            await asyncio.sleep(.01)
+        assert bridge.snapshot()['video']['local_camera']
         async with client.ws_connect(f'http://127.0.0.1:{bridge.port}/api/intercom/video/{call}', params={'token': token()}) as second:
             assert bridge.call.video_stream > first_stream
             assert bridge.snapshot()['video']['connected']
             assert not bridge.snapshot()['video']['failed']
+            assert not bridge.snapshot()['video']['local_camera'], 'replacement resets local camera state'
+            assert not bridge.snapshot()['video']['remote_camera'], 'replacement resets remote camera state'
             msg = await asyncio.wait_for(first.receive(), 2)
             assert msg.type.name in ('CLOSE', 'CLOSED')
+            # Drain the keyframe request queued on relay install.
+            assert await asyncio.wait_for(second.receive_json(), 2) == {'type': 'key'}
+            # The browser's fresh camera-on must reach the new socket
+            # (not be ignored as a duplicate), before any frame.
+            await bridge.video_command(owner, call, bridge.call.video_stream, 'camera', on=True)
+            bridge._send_video_frame(bridge.call, bridge.call.video_data, VALID_VIDEO)
+            assert await asyncio.wait_for(second.receive_json(), 2) == {'type': 'camera', 'on': True}
+            assert (await asyncio.wait_for(second.receive(), 2)).data == VALID_VIDEO
             await second.send_bytes(VALID_VIDEO)
             assert await asyncio.wait_for(second.receive_json(), 2) == {'type': 'ack', 'n': 1}
 

@@ -953,6 +953,12 @@ class Bridge:
         c.video_reconnecting = False
         c.video_rejoin_generation += 1
         c.video_frames_seen = False
+        # Camera state is per kiosk link: a live socket replacement
+        # must not inherit the old link's local/remote camera flags,
+        # or the browser's fresh camera-on is ignored as a duplicate
+        # and the new socket never receives it.
+        c.local_camera = False
+        c.remote_camera = False
         self._publish_state()
         if c.owner is not None and c.state in ('connecting', 'in_call'):
             self._video_queue(c, {'type': 'key'})

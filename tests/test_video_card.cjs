@@ -324,6 +324,80 @@ const { JSDOM } = require('jsdom');
   await tick(); await tick();
   assert(streams.length > streamsBeforeReturn,'returning resumes camera after late grant');
   click('Turn camera off'); await tick();
+  event({type:'state',state:'idle',kiosks});
+
+  // Overlapping media opens: a timeout retry supersedes the pending
+  // attempt; its late rejection/resolution must not close or
+  // overwrite the working socket, and a visibility return while a
+  // retry awaits its ticket must not start a second open.
+  const opens = [];
+  card._hass.callWS = msg => {
+    if (msg.action === 'open' && msg.call_id === 'attempts') {
+      return new Promise((resolve, reject) => opens.push({resolve, reject}));
+    }
+    return original(msg);
+  };
+  const socketsBeforeAttempts = sockets.length;
+  send('in_call',{call_id:'attempts', video:{...video,stream:21}, owner:true});
+  await until(()=>opens.length === 1);
+  const attemptSession = card._video.session;
+  attemptSession.reconnecting = true;
+  hidden = true;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  hidden = false;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  await tick(); await tick();
+  assert.equal(opens.length, 1, 'visibility return coalesces with the in-flight open');
+  card._video.mediaFailed(attemptSession);  // Open timeout: retry supersedes attempt 1.
+  await until(()=>opens.length === 2);
+  opens[1].resolve();
+  await until(()=>sockets.length === socketsBeforeAttempts+1);
+  const working = sockets.at(-1);
+  working.deliver('{"type":"ready"}'); await tick();
+  opens[0].reject(new Error('late ticket failure')); await tick(); await tick();
+  assert.equal(working.readyState, 1, 'late rejection does not close the working socket');
+  assert.equal(card._video.session.media, working, 'late rejection does not clear the working socket');
+  assert.equal(card._video.session.ready, true, 'session stays ready after late rejection');
+  // Late success: close, defer the retry ticket, supersede it, then
+  // resolve the stale attempt after the new socket is working.
+  working.close();
+  await until(()=>opens.length === 3);
+  attemptSession.attempts = 0;
+  card._video.mediaFailed(attemptSession);
+  await until(()=>opens.length === 4);
+  opens[3].resolve();
+  await until(()=>sockets.length === socketsBeforeAttempts+2);
+  const working2 = sockets.at(-1);
+  working2.deliver('{"type":"ready"}'); await tick();
+  opens[2].resolve(); await tick(); await tick();
+  assert.equal(sockets.length, socketsBeforeAttempts+2, 'late success creates no extra socket');
+  assert.equal(card._video.session.media, working2, 'late success does not overwrite the working socket');
+  assert.equal(working2.readyState, 1, 'working socket stays open after late success');
+  card._hass.callWS = original;
+  event({type:'state',state:'idle',kiosks});
+
+  // Card create/attach/remove cycles must not leak document
+  // visibility listeners (card + video helper are paired).
+  let visibilityAdds = 0, visibilityRemoves = 0;
+  const addListener = w.document.addEventListener.bind(w.document);
+  const removeListener = w.document.removeEventListener.bind(w.document);
+  w.document.addEventListener = (type, ...rest) => {
+    if (type === 'visibilitychange') visibilityAdds++;
+    return addListener(type, ...rest);
+  };
+  w.document.removeEventListener = (type, ...rest) => {
+    if (type === 'visibilitychange') visibilityRemoves++;
+    return removeListener(type, ...rest);
+  };
+  for (let i = 0; i < 3; i++) {
+    const extra = w.document.createElement('kiosk-phone-intercom-card');
+    w.document.body.appendChild(extra);
+    extra.remove();
+  }
+  w.document.addEventListener = addListener;
+  w.document.removeEventListener = removeListener;
+  assert(visibilityAdds > 0, 'visibility listeners are registered on connect');
+  assert.equal(visibilityRemoves, visibilityAdds, 'every visibility listener is removed on disconnect');
   card.remove();
   w.close();
   console.log('Video card simulation passed: roster, incoming privacy, H.264 decode/encode, PTT, permissions and camera cleanup');

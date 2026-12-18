@@ -879,7 +879,25 @@ const { JSDOM } = require('jsdom');
   await tick(); await tick();
   assert.equal(denialAsks, 2, 'push-to-talk retries the microphone');
   assert.equal(card._audio.micStopped, false, 'retry installs the microphone');
+  assert.equal(card.shadowRoot.querySelector('button.ptt'), listenPtt,
+    'mic retry success must not replace the held push-to-talk button');
+  assert.equal(card._talking, true, 'still talking while the button is held');
+  const audioBeforeRelease = messages.filter(m => m.type === 'kiosk_phone_intercom/audio' && m.call_id === 'listen-only').length;
+  captured.onaudioprocess(audioEvent);
+  await tick();
+  assert.equal(messages.filter(m => m.type === 'kiosk_phone_intercom/audio' && m.call_id === 'listen-only').length,
+    audioBeforeRelease + 1, 'held PTT sends after mic retry');
+  // Release outside the button: pointer capture retargets the
+  // release to the held element, which must still be mounted.
   listenPtt.dispatchEvent(new w.MouseEvent('pointerup', {button:0,bubbles:true,cancelable:true}));
+  await tick();
+  assert.equal(card._talking, false, 'outside release stops talking');
+  assert.equal(messages.findLast(m => m.type === 'kiosk_phone_intercom/talk' && m.call_id === 'listen-only').on, false,
+    'outside release sends talk-off');
+  captured.onaudioprocess?.(audioEvent);
+  await tick();
+  assert.equal(messages.filter(m => m.type === 'kiosk_phone_intercom/audio' && m.call_id === 'listen-only').length,
+    audioBeforeRelease + 1, 'no PCM after outside release');
   [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Hang up').click();
   await tick(); await tick();
   onEvent({...idle, announcements:[]});

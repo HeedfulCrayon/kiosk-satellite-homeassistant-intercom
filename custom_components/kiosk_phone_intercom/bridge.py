@@ -945,6 +945,7 @@ class Bridge:
         return ws
 
     async def _relay_video(self, c, ws):
+        replacing = c.video_stream != 0
         self.video_generation += 1
         c.video_stream = self.video_generation
         c.video_socket = ws
@@ -953,12 +954,12 @@ class Bridge:
         c.video_reconnecting = False
         c.video_rejoin_generation += 1
         c.video_frames_seen = False
-        # Camera state is per kiosk link: a live socket replacement
-        # must not inherit the old link's local/remote camera flags,
-        # or the browser's fresh camera-on is ignored as a duplicate
-        # and the new socket never receives it.
+        # Keep the incoming invite's camera advertisement on the first
+        # link. A replacement must announce its own state, and the phone
+        # must be able to send a fresh camera-on to that link.
         c.local_camera = False
-        c.remote_camera = False
+        if replacing:
+            c.remote_camera = False
         self._publish_state()
         if c.owner is not None and c.state in ('connecting', 'in_call'):
             self._video_queue(c, {'type': 'key'})

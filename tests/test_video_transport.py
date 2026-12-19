@@ -328,7 +328,8 @@ async def test_browser_video_reclaims_with_fresh_ticket_after_drop(video_env):
                     # Ticket stays single-use even though re-claim is allowed.
                     with pytest.raises(WSServerHandshakeError):
                         await client.ws_connect(url, protocols=['kiosk-intercom-video', secret.hex()])
-                    await ws.send_json({'type': 'camera', 'on': True})
+                    # The first relay inherits camera-on from the invite; a browser
+                    # reclaim on the same relay doesn't require a camera control.
                     await ws.send_bytes(VALID_VIDEO)
                     assert (await asyncio.wait_for(browser.receive(), 2)).data[4:] == VALID_VIDEO
                 # Browser dropped: kiosk link survives, claim released.

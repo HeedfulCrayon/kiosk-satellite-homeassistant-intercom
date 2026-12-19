@@ -260,7 +260,11 @@ const { JSDOM } = require('jsdom');
   // Camera intent survives a rejected first reopen.
   const streamsAfterRejoin = streams.length;
   assert(streamsAfterRejoin > 4, 'camera auto-restarts after rejoin');
+  const now = w.performance.now.bind(w.performance);
+  w.performance.now = () => now() + 10000;
   rejoined.close();
+  assert.equal(card._video.session.attempts, 1, 'a stable socket refills retries before its next drop');
+  w.performance.now = now;
   await until(()=>sockets.length === previousSockets+3);
   sockets.at(-1).close();  // Rejected reopen: intent must not be lost.
   await until(()=>sockets.length === previousSockets+4);
@@ -375,6 +379,54 @@ const { JSDOM } = require('jsdom');
   assert.equal(working2.readyState, 1, 'working socket stays open after late success');
   card._hass.callWS = original;
   event({type:'state',state:'idle',kiosks});
+
+  // A succession of sockets that only send ready and then close must
+  // exhaust the browser's retry budget instead of resetting that budget.
+  let socketCount = sockets.length;
+  send('in_call',{call_id:'flapping', video:{...video,stream:22}, owner:true});
+  for (let i = 0; i < 7; i++) {
+    await until(() => sockets.length === socketCount + 1);
+    socketCount++;
+    sockets.at(-1).deliver('{"type":"ready"}');
+    sockets.at(-1).close();
+    // Skip the retry delay the same way returning to a tab does.
+    w.document.dispatchEvent(new w.Event('visibilitychange'));
+  }
+  assert.equal(card._video.session.failed, true, 'ready followed by immediate close does not refill retries');
+  assert.equal(card._video.session.retryTimer, null);
+  event({type:'state',state:'idle',kiosks});
+
+  // A transport failure can reject Hang up even though the same call stays
+  // active on the bridge. Exercise both orderings of error and owner snapshot.
+  w.AudioContext = class {
+    constructor() { this.state = 'suspended'; }
+    async resume() { this.state = 'running'; }
+    async close() { this.state = 'closed'; }
+  };
+  for (const snapshotFirst of [true, false]) {
+    const callId = `hangup-${snapshotFirst}`;
+    let rejectHangup;
+    card._hass.callWS = msg => msg.action === 'hangup' && msg.call_id === callId
+      ? new Promise((resolve, reject) => { rejectHangup = reject; }) : original(msg);
+    send('in_call',{call_id:callId, video, owner:true});
+    await until(() => sockets.length > socketCount);
+    const hangingUp = card._hangup();
+    assert.equal(card._video.session, null, 'stop video immediately on Hang up');
+    card._onTransportDisconnect();
+    const reconnect = () => send('in_call',{call_id:callId, video:{...video,stream:25}, owner:true});
+    if (snapshotFirst) reconnect();
+    assert.equal(card._video.session, null, 'do not reopen media while Hang up is pending');
+    rejectHangup(new Error('connection lost'));
+    await hangingUp;
+    if (!snapshotFirst) reconnect();
+    assert.equal(card._video.session?.stream, 25, 'the owned call can reopen video on the current stream');
+    assert.equal(card._audio?.ctx.state, 'running', 'the owned call can listen again');
+    assert.equal(card._audio.micStopped, true, 'a failed hangup does not start the microphone');
+    assert.equal(card._video.session.wasCapturing, false, 'a failed hangup does not start the camera');
+    event({type:'state',state:'idle',kiosks});
+    socketCount = sockets.length;
+  }
+  card._hass.callWS = original;
 
   // Card create/attach/remove cycles must not leak document
   // visibility listeners (card + video helper are paired).

@@ -6,9 +6,10 @@ const wait = () => new Promise(r=>setTimeout(r,0));
 (async () => {
   const dom = new JSDOM('<!doctype html><body></body>', {url:'https://ha.example/',runScripts:'outside-only'});
   const w = dom.window;
+  Object.defineProperty(w.document, 'hidden', {value:false, configurable:true});
   w.eval(fs.readFileSync('custom_components/kiosk_phone_intercom/frontend/card.js','utf8'));
   const scheduled=[];
-  const ctx = {sampleRate:48000,currentTime:10,destination:{},close:()=>Promise.resolve(),
+  const ctx = {sampleRate:48000,currentTime:10,destination:{},state:'running',close:()=>Promise.resolve(),
     createBuffer:(ch,n,rate)=>({duration:n/rate,getChannelData:()=>new Float32Array(n)}),
     createBufferSource:()=>({connect(){},start(t){scheduled.push(t);}})};
   let talkAcks=[], audioAcks=[], messages=[];

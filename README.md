@@ -22,8 +22,10 @@ The integration adds a virtual phone to your Kiosk Satellite intercom and create
 
 - Home Assistant 2026.11.0 or newer.
 - One or more devices running [Kiosk Satellite](https://github.com/jxlarrea/kiosk-satellite), with its intercom enabled.
-- An iPhone or Android phone with the Home Assistant Companion app, notifications enabled, and a Home Assistant account.
-- A shared intercom key configured on your kiosks.
+- An iPhone or Android phone with the [Home Assistant Companion app](https://companion.home-assistant.io/docs/getting_started/) signed in to the same Home Assistant instance where you're installing the intercom. Use the account of the person who will use the intercom on that phone, and allow notifications in the phone's system settings. Signing in through a browser alone does not register the phone for notifications.
+- An enabled `notify.*` entity for that phone from Home Assistant's [Mobile App integration](https://www.home-assistant.io/integrations/mobile_app/), with a corresponding `notify.mobile_app_*` action. The notification entity is required even if you only plan to place outgoing calls.
+- A shared intercom key of at least 16 characters, configured on every participating kiosk.
+- An enabled LAN interface on Home Assistant with an IPv4 address that your kiosks can reach.
 
 **Privacy:** Enable **Encrypt intercom communications** in the integration and **Encrypt communications** on every participating kiosk to protect kiosk signaling, audio, and video with TLS. Like Kiosk Satellite, peers accept self-signed certificates without verifying their identity; the shared intercom key authenticates call requests, but TLS does not protect against an active network attacker impersonating a peer. Discovery is unencrypted. The connection between your phone and Home Assistant uses your Home Assistant connection settings.
 
@@ -32,7 +34,8 @@ The integration adds a virtual phone to your Kiosk Satellite intercom and create
 1. In Home Assistant, open **Settings → Marketplace → Add from link** and enter `HeedfulCrayon/kiosk-satellite-homeassistant-intercom`. Connect GitHub if prompted, then install the integration. Alternatively, install the `kiosk_phone_intercom` integration folder in Home Assistant's `custom_components` folder and restart Home Assistant.
 2. On each kiosk, turn on **Remote Administration**, **Find other kiosks**, and **Intercom**. Set the same intercom key on each one. Set **Encrypt communications** the same way on every kiosk and the phone integration.
 3. In Home Assistant, open **Settings → Devices & services → Add integration** and search for **Kiosk Satellite HomeAssistant Intercom**.
-4. Choose the Home Assistant user and Companion app notification entity for the phone. Enter the intercom key and a name for the phone. If Home Assistant offers a network choice, select the network your kiosks use.
+4. Set **Authorized Home Assistant user** to the account that will use the intercom on this phone. Separately, set **Companion app notification entity** to the phone's Mobile App `notify.*` entity. Choosing a user doesn't register a phone or filter the notification list by account. [If the notification list is empty, check the phone's registration first.](#companion-app-notification-entity-is-missing)
+   Enter the intercom key and a name for the phone. If Home Assistant offers a network choice, select the one your kiosks can reach.
 5. On the phone device in Home Assistant, set **Encrypt intercom communications** to match your kiosks. It is off by default.
 6. Open the new **Phone Intercom** dashboard in the Companion app. When your kiosks appear, select **Call** next to one and allow microphone access when asked. You can also call the phone from a kiosk and open the dashboard from the notification.
 
@@ -158,9 +161,16 @@ Entity IDs depend on the phone's device name; check the phone's device page for 
 
 - **A kiosk or phone doesn't appear:** Check that the kiosk's discovery and intercom settings are enabled, that it uses the same key, and that it can reach Home Assistant. Allow a little time for devices to appear.
 - **A screenless kiosk rings and nobody picks up.** Check **Answer mode** on the kiosk's remote admin **Intercom** tab. In **Ring** mode, press the Action button on a supported Echo Dot running Kiosk Satellite. For unattended pickup, select **Answer automatically**. The kiosk chimes and waits three seconds before connecting. [Kiosk Satellite intercom settings](https://github.com/jxlarrea/kiosk-satellite/blob/main/docs/intercom.md#a-call-coming-in) · [Echo Dot button guide](https://github.com/jxlarrea/kiosk-satellite/blob/main/docs/echo-dot.md#the-buttons)
-- **You don't receive a notification:** Check notification permission in the Companion app and make sure you selected the correct phone during setup.
+- **You don't receive a notification:** Make sure you selected the correct phone during setup, and [test its Mobile App notification action](#companion-app-notification-entity-is-missing).
 - **You can't be heard:** Allow microphone access, keep the intercom view open, and hold the talk button or switch to hands-free. Check the kiosk's microphone and talk settings too.
 - **The dashboard doesn't appear.** Check Home Assistant's notifications for a Phone Intercom setup message. If you manage Lovelace resources in YAML, add `/kiosk_phone_intercom/card.js` to your existing `lovelace.resources` list with `type: module`, reload the resources, then reload the integration. To restore a card on an existing phone view, add a Manual card with `type: custom:kiosk-phone-intercom-card`. If the same user has several phones, set the card's `entry_id` to the value in that phone's management page URL.
+
+### Companion app notification entity is missing
+
+1. On the phone, open the Companion app, confirm it's connected to the same Home Assistant instance, and allow notifications in the phone's system settings.
+2. In Home Assistant, go to **Settings → Devices & services** and open **Mobile App**. Open the device for that phone and check that it has an enabled `notify.*` entity (for example, `notify.kitchen_phone`). If the entity is disabled, enable it. If the phone isn't listed, finish setting up the Companion app. If you don't see **Mobile App** at all, check that the [Mobile App integration is enabled](https://www.home-assistant.io/integrations/mobile_app/#configuration).
+3. As a Home Assistant administrator, open **Settings → Tools → Actions** (**Developer Tools → Actions** on older versions). Find the phone's `notify.mobile_app_*` action, enter a message, and run it to check that the phone receives it. This is an action, not the entity you select in the intercom form. If the action is missing, relaunch the Companion app and restart Home Assistant, then check again. See [Companion app notification troubleshooting](https://companion.home-assistant.io/docs/troubleshooting/faqs/) if it's still missing or the test message doesn't arrive.
+4. If you were blocked during setup, reopen **Add integration** once the phone's notification entity and action are available. Select the phone's entity; other notification integrations and the generic `notify.send_message` action aren't substitutes.
 
 ## Development demo
 

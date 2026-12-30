@@ -34,6 +34,7 @@ MANAGEMENT_PATH = 'kiosk-phone-intercom-manage'
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = ['binary_sensor', 'event', 'select', 'sensor', 'switch', 'text']
 TRANSCRIPTION_TIMEOUT = 20
+OWNER_GRACE_SECONDS = 30  # Dashboard refresh window to reclaim a call.
 
 
 async def _notification_translations(hass):
@@ -291,7 +292,7 @@ async def async_setup_entry(hass, entry):
     remove_listener = hass.bus.async_listen('mobile_app_notification_action', on_notification)
     active = {'bridge': bridge, 'subscribers': subscribers, 'entry': entry,
               'announcer': announcer, 'discovery': discovery, 'remove_listener': remove_listener,
-              'state_listeners': state_listeners}
+              'state_listeners': state_listeners, 'owner_grace': None}
     hass.data[DOMAIN].setdefault('entries', {})[entry.entry_id] = active
     try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -390,20 +391,53 @@ def ws_subscribe(hass, connection, msg):
         connection.send_event(message_id, event)
 
     subscribers[connection] = send
+    bridge = active['bridge']
+    c = bridge.call
+    grace = active.get('owner_grace')
+    if c and c.owner is not None and c.owner not in subscribers:
+        # Authenticated ownership handoff: get_active already proved this
+        # connection is the phone's user. The previous owner is gone
+        # (dashboard refresh), so reclaim instead of hanging up. A
+        # second live connection never steals: owner in subscribers
+        # skips this branch entirely.
+        if grace is not None:
+            grace[1].cancel()
+            active['owner_grace'] = None
+        if c.video_data and c.video_data.browser_socket is not None:
+            hass.async_create_task(c.video_data.browser_socket.close())
+        c.owner = connection
+        bridge._publish_state()
 
     @callback
     def unsubscribe():
         subscribers.pop(connection, None)
-        c = active['bridge'].call
+        c = bridge.call
         if c and c.owner is connection:
             if c.video_data and c.video_data.browser_socket is not None:
                 hass.async_create_task(c.video_data.browser_socket.close())
-            hass.async_create_task(active['bridge'].end(owner=connection, expected=c))
+            # Grace period: a dashboard refresh resubscribes as the same
+            # user and reclaims the call; only end it if nobody returns.
+            async def expire():
+                await asyncio.sleep(OWNER_GRACE_SECONDS)
+                if active.get('owner_grace') is grace_entry:
+                    active['owner_grace'] = None
+                if bridge.call is c and c.owner is connection and connection not in subscribers:
+                    await bridge.end(owner=connection, expected=c)
+            grace_entry = (c, hass.async_create_task(expire()))
+            active['owner_grace'] = grace_entry
 
     connection.subscriptions[message_id] = unsubscribe
     connection.send_result(message_id)
-    send({'type': 'state', **active['bridge'].snapshot()})
+    send({'type': 'state', **bridge.snapshot()})
 
+
+def _still_subscribed(active, connection, subscription):
+    """True while the owning card is present or reclaimable after refresh."""
+    subscribers = active['subscribers']
+    if subscribers.get(connection) is subscription:
+        return True
+    c = active['bridge'].call
+    return c is not None and (c.owner in subscribers or active.get('owner_grace') is not None)
 
 @websocket_api.websocket_command({'type': 'kiosk_phone_intercom/action', probatio.Required('action'): str,
                                   probatio.Optional('call_id'): str, probatio.Optional('entry_id'): str,
@@ -425,7 +459,7 @@ async def ws_action(hass, connection, msg):
             subscription = subscribers.get(connection)
             await active['bridge'].reply(
                 connection, call_id=msg.get('call_id'),
-                still_subscribed=lambda: subscribers.get(connection) is subscription)
+                still_subscribed=lambda: _still_subscribed(active, connection, subscription))
         elif action in ('decline', 'hangup'):
             await active['bridge'].end(owner=connection, call_id=msg.get('call_id'),
                                        outcome='declined' if action == 'decline' else None)
@@ -519,7 +553,7 @@ async def _ws_place(hass, connection, msg, *, broadcast=False):
         return
     try:
         def still_subscribed():
-            return subscribers.get(connection) is subscription
+            return _still_subscribed(active, connection, subscription)
 
         if broadcast:
             await active['bridge'].place_broadcast(connection, still_subscribed=still_subscribed)

@@ -289,3 +289,230 @@ async def test_tickets_expire_and_unsubscribe_revokes_them(video_env):
         subscribed[0] = True
         bridge.call.video_data.ticket_expires = 0
         assert bridge.claim_video_ticket(ticket) is None
+
+
+async def _owned_browser(bridge, client, call):
+    """Start incoming video call with owner; return (kiosk_ws_ctx, url, owner)."""
+    from custom_components.kiosk_phone_intercom import video_media
+    token = lambda: issue(KEY, call, 'kiosk', secrets.token_urlsafe(8))
+    await client.post(f'http://127.0.0.1:{bridge.port}/api/intercom/call',
+        headers={'Authorization': 'Bearer ' + token()},
+        json={'call': call, 'kind': 'call', 'from': {'id': 'kiosk', 'port': 1234}, 'video': {'camera': True}})
+    owner = object()
+    active = {'bridge': bridge, 'subscribers': {owner: object()}}
+    hass = SimpleNamespace(data={'kiosk_phone_intercom': {'entries': {'phone': active}}})
+    app = web.Application()
+    async def media_handler(request):
+        return await video_media(hass, request)
+    app.router.add_get('/api/kiosk_phone_intercom/video', media_handler)
+    runner = web.AppRunner(app); await runner.setup()
+    site = web.TCPSite(runner, '127.0.0.1', 0); await site.start()
+    url = f'http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/api/kiosk_phone_intercom/video'
+    return token, owner, url, runner
+
+
+async def test_browser_video_reclaims_with_fresh_ticket_after_drop(video_env):
+    bridge, client, _ = video_env
+    call = 'reclaim-video'
+    token, owner, url, runner = await _owned_browser(bridge, client, call)
+    try:
+        async with client.ws_connect(f'http://127.0.0.1:{bridge.port}/api/intercom/video/{call}', params={'token': token()}) as ws:
+            bridge.call.owner = owner; bridge.call.state = 'in_call'
+            stream = bridge.call.video_stream
+            for round_ in range(2):
+                secret = secrets.token_bytes(32)
+                await bridge.video_command(owner, call, stream, 'open',
+                    ticket_digest=sha256(secret).hexdigest(), still_subscribed=lambda: True)
+                async with client.ws_connect(url, protocols=['kiosk-intercom-video', secret.hex()]) as browser:
+                    assert await browser.receive_json() == {'type': 'ready'}
+                    # Ticket stays single-use even though re-claim is allowed.
+                    with pytest.raises(WSServerHandshakeError):
+                        await client.ws_connect(url, protocols=['kiosk-intercom-video', secret.hex()])
+                    # The first relay inherits camera-on from the invite; a browser
+                    # reclaim on the same relay doesn't require a camera control.
+                    await ws.send_bytes(VALID_VIDEO)
+                    assert (await asyncio.wait_for(browser.receive(), 2)).data[4:] == VALID_VIDEO
+                # Browser dropped: kiosk link survives, claim released.
+                async with asyncio.timeout(2):
+                    while bridge.call.video_data.browser_claimed:
+                        await asyncio.sleep(.001)
+                assert bridge.snapshot()['video']['connected']
+                assert not bridge.snapshot()['video']['failed']
+                # Drain ack/key control frames before next round.
+                while True:
+                    try:
+                        await asyncio.wait_for(ws.receive_json(), .2)
+                    except asyncio.TimeoutError:
+                        break
+    finally:
+        await runner.cleanup()
+
+
+async def test_incoming_video_socket_replacement_mid_call(video_env):
+    bridge, client, _ = video_env
+    call = 'replace-video'
+    token = lambda: issue(KEY, call, 'kiosk', secrets.token_urlsafe(8))
+    await client.post(f'http://127.0.0.1:{bridge.port}/api/intercom/call',
+        headers={'Authorization': 'Bearer ' + token()},
+        json={'call': call, 'kind': 'call', 'from': {'id': 'kiosk', 'port': 1234}, 'video': {'camera': True}})
+    async with client.ws_connect(f'http://127.0.0.1:{bridge.port}/api/intercom/video/{call}', params={'token': token()}) as first:
+        first_stream = bridge.call.video_stream
+        # Start with the phone camera on and the kiosk camera on, so
+        # replacement must resynchronize both per-link flags.
+        owner = object()
+        bridge.call.owner = owner
+        bridge.call.state = 'in_call'
+        await bridge.video_command(owner, call, first_stream, 'camera', on=True)
+        assert await asyncio.wait_for(first.receive_json(), 2) == {'type': 'camera', 'on': True}
+        await first.send_json({'type': 'camera', 'on': True})
+        for _ in range(100):
+            if bridge.call.remote_camera:
+                break
+            await asyncio.sleep(.01)
+        assert bridge.snapshot()['video']['local_camera']
+        async with client.ws_connect(f'http://127.0.0.1:{bridge.port}/api/intercom/video/{call}', params={'token': token()}) as second:
+            assert bridge.call.video_stream > first_stream
+            assert bridge.snapshot()['video']['connected']
+            assert not bridge.snapshot()['video']['failed']
+            assert not bridge.snapshot()['video']['local_camera'], 'replacement resets local camera state'
+            assert not bridge.snapshot()['video']['remote_camera'], 'replacement resets remote camera state'
+            msg = await asyncio.wait_for(first.receive(), 2)
+            assert msg.type.name in ('CLOSE', 'CLOSED')
+            # Drain the keyframe request queued on relay install.
+            assert await asyncio.wait_for(second.receive_json(), 2) == {'type': 'key'}
+            # The browser's fresh camera-on must reach the new socket
+            # (not be ignored as a duplicate), before any frame.
+            await bridge.video_command(owner, call, bridge.call.video_stream, 'camera', on=True)
+            bridge._send_video_frame(bridge.call, bridge.call.video_data, VALID_VIDEO)
+            assert await asyncio.wait_for(second.receive_json(), 2) == {'type': 'camera', 'on': True}
+            assert (await asyncio.wait_for(second.receive(), 2)).data == VALID_VIDEO
+            await second.send_bytes(VALID_VIDEO)
+            assert await asyncio.wait_for(second.receive_json(), 2) == {'type': 'ack', 'n': 1}
+
+
+async def test_outgoing_video_redials_with_backoff_and_stops_after_hangup(video_env, monkeypatch):
+    import custom_components.kiosk_phone_intercom.bridge as bridge_mod
+    monkeypatch.setattr(bridge_mod, 'VIDEO_RECONNECT_DELAYS', (.05, .05, .05))
+    bridge, client, _ = video_env
+    connections = []
+    async def kiosk_video(request):
+        ws = web.WebSocketResponse(); await ws.prepare(request)
+        connections.append(ws)
+        if len(connections) == 1:
+            await ws.close()  # Drop first link; bridge must redial.
+            return ws
+        async for _ in ws:
+            pass
+        return ws
+    app = web.Application(); app.router.add_get('/api/intercom/video/{call_id}', kiosk_video)
+    runner = web.AppRunner(app); await runner.setup()
+    site = web.TCPSite(runner, '127.0.0.1', 0); await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        from custom_components.kiosk_phone_intercom.bridge import Call
+        c = Call('out-video', 'kiosk', '127.0.0.1', port, 'Kitchen', '', state='in_call', owner=object(), outgoing=True)
+        c.video_available = True
+        bridge.call = c
+        task = asyncio.create_task(bridge._connect_video(c))
+        async with asyncio.timeout(3):
+            while len(connections) < 2 or not bridge.snapshot()['video']['connected']:
+                await asyncio.sleep(.005)
+        assert not bridge.snapshot()['video']['failed']
+        await bridge.end(notify_peer=False)
+        await asyncio.wait_for(task, 2)
+        count = len(connections)
+        await asyncio.sleep(.2)
+        assert len(connections) == count, 'no redial after hangup'
+    finally:
+        await runner.cleanup()
+
+
+async def test_video_watchdog_requests_key_then_reconnects(video_env, monkeypatch):
+    import custom_components.kiosk_phone_intercom.bridge as bridge_mod
+    monkeypatch.setattr(bridge_mod, 'VIDEO_STALL_SECONDS', .2)
+    bridge, client, _ = video_env
+    call = 'stall-video'
+    token = lambda: issue(KEY, call, 'kiosk', secrets.token_urlsafe(8))
+    await client.post(f'http://127.0.0.1:{bridge.port}/api/intercom/call',
+        headers={'Authorization': 'Bearer ' + token()},
+        json={'call': call, 'kind': 'call', 'from': {'id': 'kiosk', 'port': 1234}, 'video': {'camera': True}})
+    async with client.ws_connect(f'http://127.0.0.1:{bridge.port}/api/intercom/video/{call}', params={'token': token()}) as ws:
+        bridge.call.owner = object(); bridge.call.state = 'in_call'; bridge.call.remote_camera = True
+        # No frames: watchdog asks for a keyframe first...
+        assert await asyncio.wait_for(ws.receive_json(), 3) == {'type': 'key'}
+        # ...then closes the stalled link so reconnect can happen.
+        async with asyncio.timeout(3):
+            while bridge.call.video_socket is not None:
+                await asyncio.sleep(.005)
+        assert bridge.snapshot()['video']['reconnecting']
+        assert not bridge.snapshot()['video']['failed']
+
+
+async def test_browser_claim_released_when_media_handler_cancelled(video_env):
+    """HA cancelling the media view must not latch the browser claim."""
+    from custom_components.kiosk_phone_intercom import video_media
+    bridge, client, _ = video_env
+    call = 'cancel-video'
+    token = lambda: issue(KEY, call, 'kiosk', secrets.token_urlsafe(8))
+    await client.post(f'http://127.0.0.1:{bridge.port}/api/intercom/call',
+        headers={'Authorization': 'Bearer ' + token()},
+        json={'call': call, 'kind': 'call', 'from': {'id': 'kiosk', 'port': 1234}, 'video': {'camera': True}})
+    owner = object()
+    active = {'bridge': bridge, 'subscribers': {owner: object()}}
+    hass = SimpleNamespace(data={'kiosk_phone_intercom': {'entries': {'phone': active}}})
+    handler_tasks = []
+    app = web.Application()
+    async def media_handler(request):
+        handler_tasks.append(asyncio.current_task())
+        return await video_media(hass, request)
+    app.router.add_get('/api/kiosk_phone_intercom/video', media_handler)
+    runner = web.AppRunner(app); await runner.setup()
+    site = web.TCPSite(runner, '127.0.0.1', 0); await site.start()
+    url = f'http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/api/kiosk_phone_intercom/video'
+    try:
+        async with client.ws_connect(f'http://127.0.0.1:{bridge.port}/api/intercom/video/{call}', params={'token': token()}) as ws:
+            bridge.call.owner = owner; bridge.call.state = 'in_call'
+            stream = bridge.call.video_stream
+            secret = secrets.token_bytes(32)
+            await bridge.video_command(owner, call, stream, 'open',
+                ticket_digest=sha256(secret).hexdigest(), still_subscribed=lambda: True)
+            browser = await client.ws_connect(url, protocols=['kiosk-intercom-video', secret.hex()])
+            assert await browser.receive_json() == {'type': 'ready'}
+            handler_tasks[-1].cancel()  # HA cancels the media handler.
+            async with asyncio.timeout(2):
+                while bridge.call.video_data.browser_claimed:
+                    await asyncio.sleep(.001)
+            await browser.close()
+            # Fresh ticket rejoins the same call and renders a new frame.
+            secret = secrets.token_bytes(32)
+            await bridge.video_command(owner, call, stream, 'open',
+                ticket_digest=sha256(secret).hexdigest(), still_subscribed=lambda: True)
+            async with client.ws_connect(url, protocols=['kiosk-intercom-video', secret.hex()]) as browser2:
+                assert await browser2.receive_json() == {'type': 'ready'}
+                await ws.send_json({'type': 'camera', 'on': True})
+                await ws.send_bytes(VALID_VIDEO)
+                assert (await asyncio.wait_for(browser2.receive(), 2)).data[4:] == VALID_VIDEO
+    finally:
+        await runner.cleanup()
+
+
+async def test_incoming_rejoin_timer_scoped_to_disconnect_generation(video_env, monkeypatch):
+    import custom_components.kiosk_phone_intercom.bridge as bridge_mod
+    monkeypatch.setattr(bridge_mod, 'VIDEO_INCOMING_REJOIN_SECONDS', .3)
+    bridge, client, _ = video_env
+    call = 'double-drop-video'
+    token = lambda: issue(KEY, call, 'kiosk', secrets.token_urlsafe(8))
+    await client.post(f'http://127.0.0.1:{bridge.port}/api/intercom/call',
+        headers={'Authorization': 'Bearer ' + token()},
+        json={'call': call, 'kind': 'call', 'from': {'id': 'kiosk', 'port': 1234}, 'video': {'camera': True}})
+    bridge.call.owner = object(); bridge.call.state = 'in_call'
+    async with client.ws_connect(f'http://127.0.0.1:{bridge.port}/api/intercom/video/{call}', params={'token': token()}):
+        pass  # First drop starts a 0.3s rejoin timer.
+    await asyncio.sleep(.15)
+    async with client.ws_connect(f'http://127.0.0.1:{bridge.port}/api/intercom/video/{call}', params={'token': token()}):
+        pass  # Second drop gets its own full window.
+    await asyncio.sleep(.2)  # Past first timer, inside second window.
+    assert bridge.snapshot()['video']['reconnecting']
+    assert not bridge.snapshot()['video']['failed'], 'first timer must not fail second rejoin'
+    await asyncio.sleep(.25)  # Second window expires.
+    assert bridge.snapshot()['video']['failed']

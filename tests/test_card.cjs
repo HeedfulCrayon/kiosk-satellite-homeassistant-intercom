@@ -58,7 +58,7 @@ const { JSDOM } = require('jsdom');
     await answering;
     assert.equal(messages.length, 0, 'a replacement call must wait for its own Answer');
     assert.equal(stops, 1, 'release the microphone acquired for the first call');
-    assert.equal(stoppedContext, stage === 'resume', 'close any audio context created for the first call');
+    assert.equal(stoppedContext, true, 'close any audio context created for the first call');
     assert.equal(card._audio, null);
     assert.match(card.shadowRoot.textContent, /Bedroom is calling/);
   }
@@ -95,7 +95,7 @@ const { JSDOM } = require('jsdom');
     'live region node survives re-renders');
   assert.equal(liveRegion.textContent, 'Call connected.');
   assert.deepEqual([...card.shadowRoot.querySelectorAll('.buttons button')].map(b=>b.textContent), ['Hold to talk','Switch to hands-free','Hang up']);
-  assert.match(card.shadowRoot.querySelector('.call-reminder').textContent, /Keep this screen open/);
+  assert.match(card.shadowRoot.querySelector('.call-reminder').textContent, /Microphone and camera pause while this screen is hidden/);
   const ptt=card.shadowRoot.querySelector('button.ptt');
   assert(ptt && /Hold to talk/.test(ptt.textContent));
   ptt.dispatchEvent(new w.MouseEvent('pointerdown',{button:0,bubbles:true,cancelable:true}));
@@ -417,6 +417,7 @@ const { JSDOM } = require('jsdom');
   await new Promise(r => setTimeout(r, 280));
   assert.equal(stoppedContext, true, 'the playback context closes after the queue drains');
 
+  hidden = false;
   onEvent({type:'state', state:'listening', caller:'Kitchen', call_id:'announcement-2', kind:'broadcast', caller_id:'kitchen'});
   await new Promise(r => setTimeout(r, 0));
   const previousCall = hass.callWS;
@@ -712,6 +713,267 @@ const { JSDOM } = require('jsdom');
   assert.equal(card.shadowRoot.querySelector('button.ptt'), talkButton);
   onEvent({...idle, announcements:[announcements[1]]});
   assert.doesNotMatch(card.shadowRoot.textContent, /Late deletion error/);
+
+  // Reload reclaim + hidden-tab capture suspension: hiding stops the
+  // microphone and talk without hanging up; returning reacquires the
+  // mic, PTT does not stick, hands-free resumes.
+  hass.callWS = normalCallWS;
+  let hiddenMicAsks = 0, hiddenTracksStopped = 0;
+  w.navigator.mediaDevices.getUserMedia = async () => {
+    hiddenMicAsks++;
+    const track = {stop() { if (!this.stopped) { this.stopped = true; hiddenTracksStopped++; } }};
+    return {getTracks: () => [track]};
+  };
+  onEvent({...idle, announcements:[]});
+  card._seenSnapshot = false;  // Simulate the refreshed card's first snapshot.
+  card._mode = 'ptt';
+  onEvent({type:'state', state:'in_call', caller:'Kitchen', call_id:'reclaim1', owner:true});
+  await tick(); await tick();
+  assert.equal(hiddenMicAsks, 1, 'reclaimed call reacquires the microphone');
+  assert.ok(card._audio, 'reclaimed call has audio again');
+  assert.equal(card._talking, false, 'PTT starts muted after reclaim');
+  const reclaimAudio = () => messages.filter(m => m.type === 'kiosk_phone_intercom/audio' && m.call_id === 'reclaim1').length;
+  const reclaimHangups = () => messages.filter(m => m.action === 'hangup' && m.call_id === 'reclaim1').length;
+  let reclaimPtt = card.shadowRoot.querySelector('button.ptt');
+  reclaimPtt.dispatchEvent(new w.MouseEvent('pointerdown', {button:0,bubbles:true,cancelable:true}));
+  await tick();
+  captured.onaudioprocess(audioEvent);
+  await tick();
+  assert.equal(reclaimAudio(), 1, 'held PTT sends after reclaim');
+  hidden = true;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  await tick();
+  assert.equal(hiddenTracksStopped, 1, 'hiding stops the microphone track');
+  assert.equal(card._talking, false, 'hiding stops talking');
+  assert.equal(reclaimHangups(), 0, 'hiding does not hang up');
+  assert.equal(messages.findLast(m => m.type === 'kiosk_phone_intercom/talk' && m.call_id === 'reclaim1').on, false,
+    'hiding sends talk-off');
+  assert.equal(captured.onaudioprocess, null, 'hiding disconnects the capture processor');
+  captured.onaudioprocess?.(audioEvent);
+  await tick();
+  assert.equal(reclaimAudio(), 1, 'no audio leaves while hidden');
+  hidden = false;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  await tick(); await tick();
+  assert.equal(hiddenMicAsks, 2, 'returning reacquires the microphone');
+  assert.equal(card._talking, false, 'PTT released while hidden does not stick');
+  captured.onaudioprocess(audioEvent);
+  await tick();
+  assert.equal(reclaimAudio(), 1, 'no audio until PTT is held again');
+  reclaimPtt = card.shadowRoot.querySelector('button.ptt');
+  reclaimPtt.dispatchEvent(new w.MouseEvent('pointerdown', {button:0,bubbles:true,cancelable:true}));
+  await tick();
+  captured.onaudioprocess(audioEvent);
+  await tick();
+  assert.equal(reclaimAudio(), 2, 'holding PTT again sends');
+  reclaimPtt.dispatchEvent(new w.MouseEvent('pointerup', {button:0,bubbles:true,cancelable:true}));
+  [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Switch to hands-free').click();
+  await tick();
+  assert.equal(card._talking, true, 'hands-free talks');
+  hidden = true;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  await tick();
+  assert.equal(card._talking, false, 'hiding pauses hands-free');
+  assert.equal(hiddenTracksStopped, 2, 'hiding stops the track again');
+  assert.equal(reclaimHangups(), 0, 'hiding still does not hang up');
+  hidden = false;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  await tick(); await tick();
+  assert.equal(hiddenMicAsks, 3, 'returning reacquires again');
+  assert.equal(card._talking, true, 'hands-free resumes on return');
+  captured.onaudioprocess(audioEvent);
+  await tick();
+  assert.equal(reclaimAudio(), 3, 'hands-free audio flows after return');
+  [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Hang up').click();
+  await tick(); await tick();
+  assert.equal(reclaimHangups(), 1, 'explicit hangup still works');
+  onEvent({type:'state', state:'in_call', caller:'Kitchen', call_id:'reclaim1', owner:true});
+  await tick(); await tick();
+  assert.equal(hiddenMicAsks, 3, 'no microphone reacquire after explicit hangup');
+  card._mode = 'ptt';
+  onEvent({...idle, announcements:[]});
+
+  // A microphone grant deferred until after the page hides must be
+  // released, not installed live; returning reacquires fresh.
+  let grantResolve, grantAsks = 0, lateTrackStopped = false;
+  w.navigator.mediaDevices.getUserMedia = () => {
+    grantAsks++;
+    if (grantAsks > 1) return normalMicrophone();
+    return new Promise(resolve => { grantResolve = resolve; });
+  };
+  card._seenSnapshot = false;
+  onEvent({type:'state', state:'in_call', caller:'Kitchen', call_id:'late-grant', owner:true});
+  await tick();
+  hidden = true;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  grantResolve({getTracks: () => [{stop() { lateTrackStopped = true; }}]});
+  await tick(); await tick();
+  assert.equal(lateTrackStopped, true, 'late microphone grant is released while hidden');
+  assert.equal(card._audio?.micStopped, true, 'no live capture graph is installed while hidden');
+  assert.equal(card._audio?.ctx?.state, 'running', 'playback stays independent of the canceled capture');
+  assert.equal(messages.filter(m => m.action === 'hangup' && m.call_id === 'late-grant').length, 0,
+    'hiding during a pending grant does not hang up');
+  hidden = false;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  await tick(); await tick();
+  assert.equal(grantAsks, 2, 'returning reacquires the microphone fresh');
+  assert.ok(card._audio && !card._audio.micStopped, 'microphone is live again after return');
+  [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Hang up').click();
+  await tick(); await tick();
+  onEvent({...idle, announcements:[]});
+
+  // Returning before the invalidated grant settles must not be
+  // treated as a denial: the late track is stopped, playback stays,
+  // and one fresh capture attempt starts once the request clears.
+  let earlyGrantResolve, earlyGrantAsks = 0, earlyLateTrackStopped = false;
+  w.navigator.mediaDevices.getUserMedia = () => {
+    earlyGrantAsks++;
+    if (earlyGrantAsks > 1) return normalMicrophone();
+    return new Promise(resolve => { earlyGrantResolve = resolve; });
+  };
+  card._seenSnapshot = false;
+  onEvent({type:'state', state:'in_call', caller:'Kitchen', call_id:'late-grant-early-return', owner:true});
+  await tick();
+  hidden = true;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  hidden = false;
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  await tick();
+  assert.equal(earlyGrantAsks, 1, 'no second request while the canceled grant is pending');
+  const heldDuringRecovery = card.shadowRoot.querySelector('button.ptt');
+  heldDuringRecovery.dispatchEvent(new w.MouseEvent('pointerdown', {button:0,bubbles:true,cancelable:true}));
+  await tick();
+  earlyGrantResolve({getTracks: () => [{stop() { earlyLateTrackStopped = true; }}]});
+  await tick(); await tick(); await tick();
+  assert.equal(earlyLateTrackStopped, true, 'late grant after early return is still released');
+  assert.equal(earlyGrantAsks, 2, 'one fresh capture attempt starts after the canceled request clears');
+  assert.ok(card._audio && !card._audio.micStopped, 'microphone is live after early-return recovery');
+  assert.equal(card._audio.ctx.state, 'running', 'playback context runs after early-return recovery');
+  assert.equal(card._audioResumeFailedFor, '', 'invalidation is not recorded as a microphone failure');
+  assert.equal(card.shadowRoot.querySelector('button.ptt'), heldDuringRecovery, 'recovery keeps the held control mounted');
+  captured.onaudioprocess(audioEvent);
+  await tick();
+  assert.ok(messages.some(m => m.type === 'kiosk_phone_intercom/audio' && m.call_id === 'late-grant-early-return'),
+    'the same hold transmits as soon as the fresh capture is ready');
+  heldDuringRecovery.dispatchEvent(new w.MouseEvent('pointerup', {button:0,bubbles:true,cancelable:true}));
+  await tick();
+  assert.equal(messages.findLast(m => m.type === 'kiosk_phone_intercom/talk' && m.call_id === 'late-grant-early-return').on, false);
+  assert.doesNotMatch(card.shadowRoot.querySelector('.error').textContent, /Could not resume microphone/);
+  const heardEarlyReturn = playbacks;
+  onEvent({type:'audio', pcm:Buffer.from([0, 0, 0, 0]).toString('base64')});
+  await tick();
+  assert.equal(playbacks, heardEarlyReturn + 1, 'incoming audio plays after early-return recovery');
+  [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Hang up').click();
+  await tick(); await tick();
+  onEvent({...idle, announcements:[]});
+
+  // Microphone denial after a reclaim still allows listening; the
+  // error is surfaced and push-to-talk retries the microphone.
+  let denialAsks = 0;
+  w.navigator.mediaDevices.getUserMedia = async () => {
+    denialAsks++;
+    if (denialAsks === 1) throw new Error('Permission denied');
+    return normalMicrophone();
+  };
+  card._seenSnapshot = false;
+  onEvent({type:'state', state:'in_call', caller:'Kitchen', call_id:'listen-only', owner:true});
+  await tick(); await tick();
+  assert.equal(card._audio?.ctx?.state, 'running', 'playback context runs despite microphone denial');
+  assert.equal(card._audio.micStopped, true, 'microphone is marked unavailable');
+  assert.match(card.shadowRoot.querySelector('.error').textContent, /Could not resume microphone: Permission denied/);
+  const heardBeforeDenial = playbacks;
+  onEvent({type:'audio', pcm:Buffer.from([0, 0, 0, 0]).toString('base64')});
+  await tick();
+  assert.equal(playbacks, heardBeforeDenial + 1, 'incoming audio plays with the microphone denied');
+  const listenContext = card._audio.ctx;
+  listenContext.state = 'interrupted';
+  listenContext.onstatechange();
+  const unlock = [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Enable call audio');
+  assert.ok(unlock, 'a running-to-interrupted call exposes a playback-only unlock');
+  const callFrame = Buffer.from([0, 0, 0, 0]).toString('base64');
+  onEvent({type:'audio', pcm:callFrame});
+  unlock.click();
+  await tick();
+  assert.equal(denialAsks, 1, 'playback unlock does not ask for capture');
+  assert.equal(playbacks, heardBeforeDenial + 2, 'playback unlock drains buffered audio');
+  listenContext.state = 'suspended';
+  listenContext.onstatechange();
+  onEvent({type:'audio', pcm:callFrame});
+  const listenPtt = card.shadowRoot.querySelector('button.ptt');
+  listenPtt.dispatchEvent(new w.MouseEvent('pointerdown', {button:0,bubbles:true,cancelable:true}));
+  await tick(); await tick();
+  assert.equal(denialAsks, 2, 'push-to-talk retries the microphone');
+  assert.equal(card._audio.ctx, listenContext, 'microphone retry reuses the receive context');
+  assert.equal(playbacks, heardBeforeDenial + 3, 'microphone retry plays queued incoming audio');
+  assert.equal(card._audio.micStopped, false, 'retry installs the microphone');
+  assert.equal(card.shadowRoot.querySelector('button.ptt'), listenPtt,
+    'mic retry success must not replace the held push-to-talk button');
+  assert.equal(card._talking, true, 'still talking while the button is held');
+  const audioBeforeRelease = messages.filter(m => m.type === 'kiosk_phone_intercom/audio' && m.call_id === 'listen-only').length;
+  captured.onaudioprocess(audioEvent);
+  await tick();
+  assert.equal(messages.filter(m => m.type === 'kiosk_phone_intercom/audio' && m.call_id === 'listen-only').length,
+    audioBeforeRelease + 1, 'held PTT sends after mic retry');
+  // Release outside the button: pointer capture retargets the
+  // release to the held element, which must still be mounted.
+  listenPtt.dispatchEvent(new w.MouseEvent('pointerup', {button:0,bubbles:true,cancelable:true}));
+  await tick();
+  assert.equal(card._talking, false, 'outside release stops talking');
+  assert.equal(messages.findLast(m => m.type === 'kiosk_phone_intercom/talk' && m.call_id === 'listen-only').on, false,
+    'outside release sends talk-off');
+  captured.onaudioprocess?.(audioEvent);
+  await tick();
+  assert.equal(messages.filter(m => m.type === 'kiosk_phone_intercom/audio' && m.call_id === 'listen-only').length,
+    audioBeforeRelease + 1, 'no PCM after outside release');
+  [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Hang up').click();
+  await tick(); await tick();
+  onEvent({...idle, announcements:[]});
+
+  // Answering with the microphone denied answers listen-only.
+  w.navigator.mediaDevices.getUserMedia = async () => { throw new Error('Permission denied'); };
+  onEvent({type:'state', state:'ringing', caller:'Kitchen', call_id:'answer-denied'});
+  await card._answer();
+  assert.equal(messages.at(-1).action, 'answer', 'denied microphone still answers');
+  assert.match(card.shadowRoot.querySelector('.error').textContent, /Microphone unavailable, you can still listen/);
+  onEvent({type:'state', state:'in_call', caller:'Kitchen', call_id:'answer-denied', owner:true});
+  const heardAnswerDenied = playbacks;
+  onEvent({type:'audio', pcm:Buffer.from([0, 0, 0, 0]).toString('base64')});
+  await tick();
+  assert.equal(playbacks, heardAnswerDenied + 1, 'listen-only answer hears the kiosk');
+  [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Hang up').click();
+  await tick(); await tick();
+  onEvent({...idle, announcements:[]});
+
+  // Web Audio without a microphone API is listen-only on answer and
+  // on reclaim, not a hard failure (secure context still required).
+  w.navigator.mediaDevices.getUserMedia = undefined;
+  onEvent({type:'state', state:'ringing', caller:'Kitchen', call_id:'answer-no-mic-api'});
+  await card._answer();
+  assert.equal(messages.at(-1).action, 'answer', 'missing microphone API still answers listen-only');
+  assert.match(card.shadowRoot.querySelector('.error').textContent, /Microphone unavailable, you can still listen/);
+  assert.equal(card._audio?.ctx?.state, 'running', 'playback context runs without a microphone API');
+  onEvent({type:'state', state:'in_call', caller:'Kitchen', call_id:'answer-no-mic-api', owner:true});
+  const heardNoMicApi = playbacks;
+  onEvent({type:'audio', pcm:Buffer.from([0, 0, 0, 0]).toString('base64')});
+  await tick();
+  assert.equal(playbacks, heardNoMicApi + 1, 'listen-only answer without microphone API hears the kiosk');
+  [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Hang up').click();
+  await tick(); await tick();
+  onEvent({...idle, announcements:[]});
+  card._seenSnapshot = false;
+  onEvent({type:'state', state:'in_call', caller:'Kitchen', call_id:'reclaim-no-mic-api', owner:true});
+  await tick(); await tick();
+  assert.equal(card._audio?.ctx?.state, 'running', 'reclaim without microphone API keeps playback');
+  assert.equal(card._audio.micStopped, true, 'reclaim without microphone API is listen-only');
+  assert.match(card.shadowRoot.querySelector('.error').textContent, /Could not resume microphone: This browser does not support microphone capture/);
+  const heardReclaimNoMicApi = playbacks;
+  onEvent({type:'audio', pcm:Buffer.from([0, 0, 0, 0]).toString('base64')});
+  await tick();
+  assert.equal(playbacks, heardReclaimNoMicApi + 1, 'reclaimed listen-only call hears the kiosk');
+  [...card.shadowRoot.querySelectorAll('button')].find(b => b.textContent === 'Hang up').click();
+  await tick(); await tick();
+  onEvent({...idle, announcements:[]});
+  w.navigator.mediaDevices.getUserMedia = normalMicrophone;
 
   Object.defineProperty(w, 'isSecureContext', {value:false, configurable:true});
   onEvent({...firstLive, call_id:'insecure'});

@@ -7,6 +7,7 @@ import re
 import time
 from urllib.parse import urlsplit
 from weakref import WeakValueDictionary
+from types import SimpleNamespace
 
 from aiohttp import ClientError
 from zeroconf import IPVersion, ServiceStateChange
@@ -442,3 +443,22 @@ class KioskDiscovery:
         self.peers.clear()
         self.generations.clear()
         self.evicted.clear()
+
+
+async def async_advertised_targets(zeroconf):
+    """Collect initial mDNS names for a first-time standalone setup.
+
+    Do not connect to any advertised endpoint; identity is checked separately
+    by the configured caller at runtime with its chosen shared key.
+    """
+    class NameBrowse(KioskDiscovery):
+        async def probe(self, peer, **kwargs):
+            return None
+
+    browser = NameBrowse(zeroconf, SimpleNamespace(_publish_state=lambda: None))
+    try:
+        await browser.start()
+        await asyncio.sleep(1.25)
+        return {peer_id: peer.name for peer_id, peer in browser.peers.items()}
+    finally:
+        await browser.stop()

@@ -197,6 +197,86 @@ async def check_video_access(session, ha_url, bridge_url, kiosk_port, access, ot
     print('PASS: video negotiates over real HA and isolates media and controls to the owning connection')
 
 
+async def start_intercom_flow(admin, flow_url, kind='phone'):
+    async with admin.post(flow_url, json={'handler': 'kiosk_phone_intercom'}) as response:
+        menu = await response.json()
+        assert response.status == 200 and menu['type'] == 'menu', menu
+        assert set(menu['menu_options']) == {'phone', 'go2rtc'}, menu
+    async with admin.post(f'{flow_url}/{menu["flow_id"]}', json={'next_step_id': kind}) as response:
+        flow = await response.json()
+        assert response.status == 200 and flow['type'] == 'form' and flow['step_id'] == kind, flow
+        return flow
+
+
+async def check_go2rtc_door(hass, ha_url, access, receiving_entry):
+    from homeassistant.helpers import device_registry as dr
+    from custom_components.kiosk_phone_intercom.discovery import Peer
+    from tests.test_go2rtc_call import until
+
+    bell = 'binary_sensor.smoke_doorbell'
+    contact = 'binary_sensor.smoke_door_contact'
+    for entity_id in (bell, contact):
+        hass.states.async_set(entity_id, 'off')
+    await hass.async_block_till_done()
+    data = hass.data['kiosk_phone_intercom']
+    phone = data['entries'][receiving_entry.entry_id]['bridge']
+    flow_url = f'{ha_url}/api/config/config_entries/flow'
+    config = {'display_name': 'Side Gate', 'go2rtc_url': 'rtsp://192.168.88.5:8554/gate',
+              'call_sensor': bell, 'door_sensor': contact, 'ring_targets': [phone.virtual_id],
+              'key': KEY, 'network': 'test-network', 'tls': False}
+    async with ClientSession(headers={'Authorization': f'Bearer {access}'}) as admin:
+        flow = await start_intercom_flow(admin, flow_url, 'go2rtc')
+        selector = next(f for f in flow['data_schema'] if f['name'] == 'ring_targets')
+        assert phone.virtual_id in str(selector), selector
+        assert not any(f['name'] == 'notify_entity' for f in flow['data_schema'])
+        async with admin.post(f'{flow_url}/{flow["flow_id"]}', json=config) as response:
+            result = await response.json()
+            assert response.status == 200 and result['type'] == 'create_entry', result
+    entry_id = result['result']['entry_id']
+    try:
+        assert hass.config_entries.async_get_entry(entry_id).state.value == 'loaded'
+        assert entry_id not in data['entries'], 'go2rtc must not create a phone endpoint or dashboard'
+        device = next((device for device in dr.async_entries_for_config_entry(dr.async_get(hass), entry_id)
+                       if ('kiosk_phone_intercom', entry_id) in device.identifiers), None)
+        assert device is not None and device.name == 'Side Gate'
+        door = data['go2rtc_entries'][entry_id]['bridge']
+        door.discovery.peers[phone.virtual_id] = Peer(
+            phone.virtual_id, phone.virtual_id, phone.display_name, phone.local_ip, phone.port, False,
+        )
+
+        def no_media_while_ringing():
+            raise AssertionError('Opening media while the doorbell is ringing')
+
+        door.media_factory = no_media_while_ringing
+        hass.states.async_set(bell, 'on')
+        async with asyncio.timeout(4):
+            await until(lambda: phone.call is not None)
+            assert phone.call.name == 'Side Gate' and door.call.state == 'calling'
+            assert door.call.media_task is None
+            hass.states.async_set(contact, 'on')
+            await until(lambda: door.call is None and phone.call is None)
+            assert door.last_reason == 'Door opened'
+        async with ClientSession(headers={'Authorization': f'Bearer {access}'}) as admin:
+            async with admin.post(flow_url, json={'handler': 'kiosk_phone_intercom', 'entry_id': entry_id}) as response:
+                form = await response.json()
+                assert response.status == 200 and form['step_id'] == 'reconfigure_go2rtc', form
+                assert KEY not in str(form), 'Reconfigure must not return the shared key'
+            config.pop('key')
+            config.pop('door_sensor')
+            async with admin.post(f'{flow_url}/{form["flow_id"]}', json=config) as response:
+                updated = await response.json()
+                assert response.status == 200 and updated['reason'] == 'reconfigure_successful', updated
+        await hass.async_block_till_done()
+        restored = hass.config_entries.async_get_entry(entry_id)
+        assert restored.state.value == 'loaded' and not restored.data['door_sensor']
+        assert restored.data['ring_targets'] == [phone.virtual_id] and restored.data['key'] == KEY
+        assert data['go2rtc_entries'][entry_id]['bridge'] is not door and door.session.closed
+    finally:
+        await hass.config_entries.async_remove(entry_id)
+    assert entry_id not in data['go2rtc_entries']
+    print('PASS: Go2rtc setup, doorbell rings the selected phone without opening media, and opening the door cancels the ring')
+
+
 async def check_registered_companion_push(hass, ha_url, kiosk_port, access, user_id, pushes):
     """Use real Mobile App registrations and notify services, with a local relay."""
     from homeassistant.helpers import entity_registry as er
@@ -225,9 +305,7 @@ async def check_registered_companion_push(hass, ha_url, kiosk_port, access, user
                          if e.data['webhook_id'] == registrations[os_name])
             entity = next(e.entity_id for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
                           if e.domain == 'notify')
-            async with admin.post(flow_url, json={'handler': 'kiosk_phone_intercom'}) as response:
-                flow = await response.json()
-                assert flow['type'] == 'form', flow
+            flow = await start_intercom_flow(admin, flow_url)
             bridge_port = free_port()
             async with admin.post(f'{flow_url}/{flow["flow_id"]}', json={
                 'network': 'test-network', 'key': KEY, 'notify_entity': entity, 'port': bridge_port,
@@ -350,15 +428,12 @@ async def main():
                 await admin_ws.send_json({'id':102,'type':'lovelace/config/save','url_path':'kiosk-phone-intercom',
                                           'config':{'views':[{'title':'Existing view','cards':[]}]}})
                 assert (await next_matching(admin_ws,lambda x:x.get('id')==102))['success']
-            async with admin.post(f'http://127.0.0.1:{ha_port}/api/config/config_entries/flow',
-                                  json={'handler':'kiosk_phone_intercom'}) as response:
-                flow = await response.json()
-                assert response.status == 200 and flow['type'] == 'form', flow
-                names = {field['name'] for field in flow['data_schema']}
-                assert not names.intersection({'peer_ip','peer_id','dashboard_path','local_ip'}), names
-                assert 'network' in names, names
-                user_field = next(field for field in flow['data_schema'] if field['name']=='user_id')
-                assert user.id in str(user_field), user_field
+            flow = await start_intercom_flow(admin, flow_url)
+            names = {field['name'] for field in flow['data_schema']}
+            assert not names.intersection({'peer_ip','peer_id','dashboard_path','local_ip'}), names
+            assert 'network' in names, names
+            user_field = next(field for field in flow['data_schema'] if field['name']=='user_id')
+            assert user.id in str(user_field), user_field
             hass.config.language = 'fr'
             async with admin.post(f'http://127.0.0.1:{ha_port}/api/config/config_entries/flow/{flow["flow_id"]}',
                                   json=info) as response:
@@ -909,10 +984,7 @@ async def main():
             # Add a second phone with the same HA user and verify real WS routing.
             second_info = {**info, 'port': free_port(), 'display_name': 'Second Phone'}
             async with ClientSession(headers={'Authorization': 'Bearer '+access}) as admin:
-                async with admin.post(f'http://127.0.0.1:{ha_port}/api/config/config_entries/flow',
-                                      json={'handler':'kiosk_phone_intercom'}) as response:
-                    second_flow = await response.json()
-                    assert second_flow['type'] == 'form', second_flow
+                second_flow = await start_intercom_flow(admin, flow_url)
                 async with admin.post(f'http://127.0.0.1:{ha_port}/api/config/config_entries/flow/{second_flow["flow_id"]}',
                                       json=second_info) as response:
                     result = await response.json()
@@ -928,6 +1000,7 @@ async def main():
             assert second_view['visible'] == [{'user': user.id}]
             assert second.data['dashboard_path'] == f'/{second.data["managed_dashboard"]}/{second_view["path"]}'
             assert (await dashboard.async_load(False))['views'][0]['title'] == 'User edited'
+            await check_go2rtc_door(hass, f'http://127.0.0.1:{ha_port}', access, second)
             async with ClientSession() as session:
                 async with session.ws_connect(f'http://127.0.0.1:{ha_port}/api/websocket') as ws:
                     await ws.receive_json(); await ws.send_json({'type':'auth','access_token':access})

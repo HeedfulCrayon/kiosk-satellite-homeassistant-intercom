@@ -378,6 +378,10 @@ async def setup(page, instance, title):
     await asyncio.sleep(.9)
     await page.get_by_role('button', name='Kiosk Satellite HomeAssistant Intercom', exact=False).click()
     flow = page.locator('dialog-data-entry-flow')
+    phone_choice = flow.get_by_text('Phone intercom', exact=True)
+    await flow.get_by_role('button', name='Authorized Home Assistant user', exact=False).or_(phone_choice).first.wait_for()
+    if await phone_choice.is_visible():
+        await phone_choice.click()
     await expect(flow.get_by_role('button', name='Authorized Home Assistant user', exact=False)).to_be_visible()
     await caption(page, 'Choose your Home Assistant user and use the kiosk’s shared key', .9, side=True)
     await flow.locator('input[type=password]').press_sequentially(instance.intercom_key, delay=40)

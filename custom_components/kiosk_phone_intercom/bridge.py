@@ -259,6 +259,9 @@ class Bridge:
         app.router.add_get('/api/intercom/video/{call_id}', self.video)
         return app
 
+    def _outbound_connector(self):
+        return None  # Phones keep the normal aiohttp/OS routing defaults.
+
     async def start(self):
         async def reject_redirect(_session, _context, _params):
             # aiohttp WebSocket handshakes follow redirects by default.
@@ -266,7 +269,8 @@ class Bridge:
             raise ClientError('Intercom redirects are not allowed')
         trace = TraceConfig()
         trace.on_request_redirect.append(reject_redirect)
-        self.session = ClientSession(timeout=ClientTimeout(total=4), trace_configs=[trace])
+        self.session = ClientSession(timeout=ClientTimeout(total=4), trace_configs=[trace],
+                                     connector=self._outbound_connector())
         self.runner = web.AppRunner(self.app(), access_log=None)
         await self.runner.setup()
         try:

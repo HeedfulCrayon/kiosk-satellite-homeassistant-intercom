@@ -37,30 +37,30 @@ async def _target(hass, entity_id):
 async def test_single_network_is_automatic_and_port_conflicts_are_rejected():
     flow = flow_for([SimpleNamespace(data={'local_ip': '192.168.1.2', 'port': 8767})])
     with patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value={'lan': NETWORKS['lan']}):
-        form = await flow.async_step_user()
+        form = await flow.async_step_phone()
         assert not {'network', 'tls'} & {str(key) for key in form['data_schema'].schema}
         assert form['data_schema']({key: value for key, value in DATA.items() if key != 'port'})['port'] == 8768
-        conflict = await flow.async_step_user({**DATA, 'port': 8767})
+        conflict = await flow.async_step_phone({**DATA, 'port': 8767})
         assert conflict['errors']['port'] == 'port_in_use'
-        created = await flow.async_step_user(DATA)
+        created = await flow.async_step_phone(DATA)
         assert created['title'] == 'Second' and created['data']['network'] == 'lan'
 
 
 async def test_multiple_networks_require_a_valid_selection():
     flow = flow_for()
     with patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value=NETWORKS):
-        form = await flow.async_step_user()
+        form = await flow.async_step_phone()
         assert 'network' in {str(key) for key in form['data_schema'].schema}
-        assert (await flow.async_step_user(DATA))['errors']['base'] == 'invalid_network'
-        assert (await flow.async_step_user({**DATA, 'network': 'missing'}))['errors']['base'] == 'invalid_network'
-        result = await flow.async_step_user({**DATA, 'network': 'iot'})
+        assert (await flow.async_step_phone(DATA))['errors']['base'] == 'invalid_network'
+        assert (await flow.async_step_phone({**DATA, 'network': 'missing'}))['errors']['base'] == 'invalid_network'
+        result = await flow.async_step_phone({**DATA, 'network': 'iot'})
         assert result['data']['network'] == 'iot'
 
 
 async def test_no_network_prevents_configuration():
     flow = flow_for()
     with patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value={}):
-        assert (await flow.async_step_user(DATA))['errors']['base'] == 'network_unavailable'
+        assert (await flow.async_step_phone(DATA))['errors']['base'] == 'network_unavailable'
 
 
 async def test_reconfigure_changes_network_without_losing_credentials():
@@ -80,11 +80,11 @@ async def test_reconfigure_changes_network_without_losing_credentials():
 async def test_whisper_entity_is_optional_and_must_be_speech_to_text():
     flow = flow_for()
     with patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value={'lan': NETWORKS['lan']}):
-        created = await flow.async_step_user({**DATA, 'stt_entity': 'notify.phone'})
+        created = await flow.async_step_phone({**DATA, 'stt_entity': 'notify.phone'})
         assert created['errors']['stt_entity'] == 'invalid_stt'
-        created = await flow.async_step_user({**DATA, 'stt_entity': 'stt.whisper'})
+        created = await flow.async_step_phone({**DATA, 'stt_entity': 'stt.whisper'})
         assert created['data']['stt_entity'] == 'stt.whisper'
-        created = await flow.async_step_user(DATA)
+        created = await flow.async_step_phone(DATA)
         assert 'stt_entity' not in created['data']
 
 
@@ -92,13 +92,13 @@ async def test_invalid_notify_entity_is_rejected():
     flow = flow_for()
     with patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value={'lan': NETWORKS['lan']}), \
          patch('custom_components.kiosk_phone_intercom.config_flow.mobile_notify_target', return_value=None):
-        assert (await flow.async_step_user(DATA))['errors']['notify_entity'] == 'invalid_notify'
+        assert (await flow.async_step_phone(DATA))['errors']['notify_entity'] == 'invalid_notify'
 
 
 async def test_short_shared_key_is_rejected_and_whitespace_is_stripped():
     flow = flow_for()
     with patch('custom_components.kiosk_phone_intercom.config_flow.async_available_networks', new_callable=AsyncMock, return_value={'lan': NETWORKS['lan']}):
-        assert (await flow.async_step_user({**DATA, 'key': 'short'}))['errors']['key'] == 'invalid_key'
-        assert (await flow.async_step_user({**DATA, 'key': '  too-short  '}))['errors']['key'] == 'invalid_key'
-        created = await flow.async_step_user({**DATA, 'key': '  a-long-enough-shared-key  '})
+        assert (await flow.async_step_phone({**DATA, 'key': 'short'}))['errors']['key'] == 'invalid_key'
+        assert (await flow.async_step_phone({**DATA, 'key': '  too-short  '}))['errors']['key'] == 'invalid_key'
+        created = await flow.async_step_phone({**DATA, 'key': '  a-long-enough-shared-key  '})
         assert created['data']['key'] == 'a-long-enough-shared-key'

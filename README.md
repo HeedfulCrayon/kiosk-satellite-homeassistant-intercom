@@ -13,6 +13,7 @@ The integration adds a virtual phone to your Kiosk Satellite intercom and create
 - **Talk your way:** hold the talk button while speaking, or switch to hands-free conversation.
 - **Add multiple phones.** Each phone has its own name, notifications, and dashboard view.
 - **See available kiosks** and open their management pages from the virtual phone's overview.
+- **Ring from a doorbell or gate** using a go2rtc audio stream and Home Assistant sensors, without setting up a Companion app account for the doorbell itself.
 
 ![Phone Intercom dashboard showing a kitchen kiosk ready to call](docs/images/phone-intercom-dashboard.jpg)
 
@@ -33,7 +34,7 @@ The integration adds a virtual phone to your Kiosk Satellite intercom and create
 
 1. In Home Assistant, open **Settings → Marketplace → Add from link** and enter `HeedfulCrayon/kiosk-satellite-homeassistant-intercom`. Connect GitHub if prompted, then install the integration. Alternatively, install the `kiosk_phone_intercom` integration folder in Home Assistant's `custom_components` folder and restart Home Assistant.
 2. On each kiosk, turn on **Remote Administration**, **Find other kiosks**, and **Intercom**. Set the same intercom key on each one. Set **Encrypt communications** the same way on every kiosk and the phone integration.
-3. In Home Assistant, open **Settings → Devices & services → Add integration** and search for **Kiosk Satellite HomeAssistant Intercom**.
+3. In Home Assistant, open **Settings → Devices & services → Add integration**, search for **Kiosk Satellite HomeAssistant Intercom**, and choose **Phone intercom**.
 4. Set **Authorized Home Assistant user** to the account that will use the intercom on this phone. Separately, set **Companion app notification entity** to the phone's Mobile App `notify.*` entity. Choosing a user doesn't register a phone or filter the notification list by account. [If the notification list is empty, check the phone's registration first.](#companion-app-notification-entity-is-missing)
    Enter the intercom key and a name for the phone. If Home Assistant offers a network choice, select the one your kiosks can reach.
 5. On the phone device in Home Assistant, set **Encrypt intercom communications** to match your kiosks. It is off by default.
@@ -46,6 +47,17 @@ If you are updating from an earlier version, your saved settings and dashboard e
 Removing a phone from **Settings → Devices & services** also removes its original, unedited view. After the last phone is removed, the integration can delete the empty dashboard it created. It keeps edited views, custom dashboard content, and older dashboards whose ownership it cannot verify.
 
 To change encryption later, use the phone device’s **Encrypt intercom communications** switch in Home Assistant. Changing the setting reloads the phone integration and ends its active call. Encrypted calls use an additional automatically assigned TCP port on Home Assistant; kiosks must be able to reach it. The integration generates a temporary self-signed certificate when it starts.
+
+## Add a go2rtc doorbell or gate intercom
+
+Add the integration again and choose **Go2rtc intercom (doorbell or gate)**. This entry makes outgoing audio calls only; it does not create a phone dashboard or require a Companion app to be registered. Phones you select as recipients still use their existing Phone Intercom entries.
+
+1. Enter the go2rtc RTSP restream URL (for example, `rtsp://192.168.1.10:8554/front_door_twoway`). Use a private IPv4 address and an RTSP restream without credentials. The stream needs a microphone audio track and a go2rtc RTSP PCMA or PCMU speaker backchannel. FFmpeg must be available to the Home Assistant process, not just installed on a separate Frigate host.
+2. Choose a **Call button binary sensor** that goes from `off` to `on` for each press, then resets to `off`. You can expose a vendor button event through a template binary sensor if necessary.
+3. Optionally choose a **Door or lock sensor that ends the call**. An `off` → `on` binary sensor or a `locked`/`unlocking` → `unlocked` lock stops ringing or hangs up an active call. Use a template binary sensor if your device reports open/unlocked as `off`. The integration does not open the door, operate the lock, or treat a restored `on`/`unlocked` state as a new event.
+4. Choose **Devices to ring**. If a kiosk isn't listed, make sure it is online with discovery and intercom enabled, then reopen setup, or enter its intercom ID. Set the same shared key and encryption mode used by the recipients. On HA, allow recipients to reach the automatically assigned TCP listener port.
+
+The first device to answer takes the call, and the other rings stop. The RTSP audio connections open only after a recipient answers and close when the call ends. If a kiosk is set to answer automatically, it can be that first recipient. Keep any always-on Frigate recording or live-view stream separate from the talkback stream and with its speaker backchannel disabled; some doorbells suppress button presses while talkback is open. Kiosk/phone TLS settings do not encrypt the RTSP leg, so keep that leg on a trusted local network. Use **Reconfigure** on the go2rtc entry to change its sensors or recipients.
 
 ## Using the intercom
 

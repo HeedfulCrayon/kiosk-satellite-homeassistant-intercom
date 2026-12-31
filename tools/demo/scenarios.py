@@ -15,6 +15,58 @@ async def setup_only(page, instance, entry, dash, card, mark_audio):
     await caption(page, 'Setup verified · the phone dashboard can see the simulated kiosk', 2.3)
 
 
+async def go2rtc_doorbell(page, instance, entry, dash, card, mark_audio):
+    hass = instance.hass
+    bell, contact = 'binary_sensor.demo_bell', 'binary_sensor.demo_contact'
+    hass.states.async_set(bell, 'off', {'friendly_name': 'Demo call button'})
+    hass.states.async_set(contact, 'off', {'friendly_name': 'Demo gate contact', 'device_class': 'opening'})
+    phone = hass.data[COMPONENT]['entries'][entry.entry_id]['bridge']
+    await page.goto(HA + '/config/integrations', wait_until='domcontentloaded')
+    await page.get_by_role('button', name='Add integration', exact=False).first.click()
+    await page.get_by_placeholder('Search for a brand name').fill('Kiosk Satellite')
+    await page.get_by_role('button', name='Kiosk Satellite HomeAssistant Intercom', exact=False).click()
+    flow = page.locator('dialog-data-entry-flow')
+    await flow.get_by_text('Go2rtc intercom (doorbell or gate)', exact=True).click()
+    stream = flow.get_by_role('textbox', name='Local go2rtc RTSP URL', exact=False)
+    await expect(stream).to_be_visible()
+    await caption(page, 'Go2rtc device setup · call button, gate contact, and recipients', 1.4, side=True)
+    await flow.get_by_role('textbox', name='Name shown to recipients', exact=False).fill('Demo Gate')
+    await stream.fill(f'rtsp://{KIOSK_IP}:8554/gate')
+    await flow.locator('input[type=password]').fill(instance.intercom_key)
+    for i, name in enumerate(('Demo call button', 'Demo gate contact')):
+        await flow.locator('ha-selector-entity ha-picker-field button').nth(i).click()
+        await flow.locator('ha-list-item-option').filter(has_text=name).click()
+    chip = flow.get_by_role('button', name=f'Remove Demo Phone ({phone.virtual_id})', exact=True)
+    if not await chip.is_visible():
+        await flow.get_by_role('toolbar', name='Devices to ring').get_by_role('button', name='Add', exact=True).click()
+        await flow.get_by_text(f'Demo Phone ({phone.virtual_id})', exact=True).click()
+    await expect(chip).to_be_visible()
+    await caption(page, 'Open the gate to end the call; the sensor never unlocks it', 1.6, side=True)
+    await flow.locator('ha-button').filter(has_text='Submit').click()
+    finish = flow.get_by_role('button', name='Skip and finish', exact=True)
+    await expect(finish).to_be_visible(timeout=12000)
+    await finish.click()
+
+    door_entry = next(e for e in hass.config_entries.async_entries(COMPONENT) if e.data.get('kind') == 'go2rtc')
+    assert door_entry.state.value == 'loaded' and door_entry.data['ring_targets'] == [phone.virtual_id]
+    door = hass.data[COMPONENT]['go2rtc_entries'][door_entry.entry_id]['bridge']
+    async with asyncio.timeout(8):
+        while phone.virtual_id not in door.discovery.peers:
+            await asyncio.sleep(.1)
+    await page.goto(dash, wait_until='domcontentloaded')
+    await expect(card.get_by_role('button', name='Call', exact=True)).to_be_enabled()
+    hass.states.async_set(bell, 'on')
+    answer = card.get_by_role('button', name='Answer', exact=True)
+    await expect(answer).to_be_visible()
+    assert door.call.state == 'calling' and door.call.media_task is None
+    await caption(page, 'Simulated button press → the selected phone rings', 2.3)
+    hass.states.async_set(contact, 'on')
+    await expect(answer).to_be_hidden()
+    assert door.call is None and phone.call is None and door.last_reason == 'Door opened'
+    await caption(page, 'Simulated gate opened → the ring stops, no speaker session opened', 2.5)
+    print('Go2rtc doorbell UI verified: setup, target selection, ring, and contact cancellation', flush=True)
+
+
 def speech(text):
     wav = subprocess.run(['espeak-ng', '-v', 'en-us', '-s', '155', '--stdout', text],
                          stdout=subprocess.PIPE, check=True).stdout
@@ -330,6 +382,7 @@ async def video_calls(page, instance, entry, dash, card, mark_audio):
 
 
 SCENARIOS = {
+    'go2rtc-doorbell': go2rtc_doorbell,
     'setup': setup_only,
     'announcements': announcements,
     'announcement-controls': announcement_controls,

@@ -16,12 +16,14 @@ from homeassistant.components.zeroconf import async_get_async_instance
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv, entity_registry as er
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.translation import async_get_translations
 
 from .bridge import Bridge, LAN_NETWORKS
 from .const import DO_NOT_DISTURB, DOMAIN, NAME, PLAY_ANNOUNCEMENTS_LIVE, STT_ENTITY
 from .dashboard import ensure_dashboard, remove_dashboard_view
 from .discovery import IdentityCoordinator, KioskDiscovery, safe_admin_origin
+from .go2rtc_runtime import async_setup_go2rtc_entry, async_unload_go2rtc_entry
 from .mdns import Announcer, announcement
 from .network import async_available_networks
 from .tls import server_context
@@ -150,6 +152,11 @@ async def async_migrate_entry(hass, entry):
 
 async def async_setup_entry(hass, entry):
     local_ip = await async_get_local_address(hass, entry.data.get('network'))
+    if entry.data.get('kind') == 'go2rtc':
+        dr.async_get(hass).async_get_or_create(config_entry_id=entry.entry_id,
+                                              identifiers={(DOMAIN, entry.entry_id)},
+                                              name=entry.data['display_name'], model='Go2rtc intercom')
+        return await async_setup_go2rtc_entry(hass, entry, local_ip)
     if entry.title == 'Kiosk Phone Intercom':
         hass.config_entries.async_update_entry(entry, title=NAME)
     try:
@@ -324,6 +331,8 @@ async def _stop_active(active):
 
 
 async def async_unload_entry(hass, entry):
+    if entry.data.get('kind') == 'go2rtc':
+        return await async_unload_go2rtc_entry(hass, entry)
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
     active = hass.data[DOMAIN].get('entries', {}).pop(entry.entry_id, None)
@@ -333,7 +342,8 @@ async def async_unload_entry(hass, entry):
 
 
 async def async_remove_entry(hass, entry):
-    await remove_dashboard_view(hass, entry)
+    if entry.data.get('kind') != 'go2rtc':
+        await remove_dashboard_view(hass, entry)
 
 
 def get_active(hass, connection, msg, *, management=False):

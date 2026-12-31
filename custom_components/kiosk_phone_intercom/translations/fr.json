@@ -72,6 +72,13 @@
     "step": {
       "user": {
         "title": "Kiosk Satellite HomeAssistant Intercom",
+        "menu_options": {
+          "phone": "Interphone téléphonique",
+          "go2rtc": "Interphone go2rtc (sonnette ou portail)"
+        }
+      },
+      "phone": {
+        "title": "Configurer un interphone téléphonique",
         "description": "Sélectionnez l’utilisateur Home Assistant et saisissez la clé interphone partagée. Si plusieurs réseaux sont activés, choisissez celui auquel vos kiosques peuvent accéder. Vous pourrez aussi choisir une entité de transcription vocale plus tard depuis la page de l’appareil téléphonique.",
         "data": {
           "key": "Clé interphone partagée",
@@ -81,6 +88,34 @@
           "network": "Réseau pour les connexions des kiosques",
           "notify_entity": "Entité de notification de l’application Companion",
           "stt_entity": "Entité de transcription vocale (facultatif)"
+        }
+      },
+      "go2rtc": {
+        "title": "Configurer un interphone go2rtc",
+        "description": "Le bouton d’appel fait sonner les appareils sélectionnés. Le haut-parleur n’est utilisé qu’après une réponse. Si un capteur est configuré, ouvrir la porte ou déverrouiller la serrure met fin à l’appel.",
+        "data": {
+          "display_name": "Nom affiché aux destinataires",
+          "go2rtc_url": "URL RTSP locale go2rtc",
+          "call_sensor": "Capteur binaire du bouton d’appel",
+          "door_sensor": "Capteur de porte ou serrure qui met fin à l’appel (facultatif)",
+          "ring_targets": "Appareils à faire sonner",
+          "key": "Clé interphone partagée",
+          "tls": "Chiffrer les connexions aux kiosques et téléphones",
+          "network": "Réseau pour les connexions des kiosques"
+        }
+      },
+      "reconfigure_go2rtc": {
+        "title": "Reconfigurer l’interphone go2rtc",
+        "description": "Modifiez le flux, les capteurs ou les destinataires. Laissez la clé partagée vide pour conserver la clé actuelle.",
+        "data": {
+          "display_name": "Nom affiché aux destinataires",
+          "go2rtc_url": "URL RTSP locale go2rtc",
+          "call_sensor": "Capteur binaire du bouton d’appel",
+          "door_sensor": "Capteur de porte ou serrure qui met fin à l’appel (facultatif)",
+          "ring_targets": "Appareils à faire sonner",
+          "key": "Clé interphone partagée",
+          "tls": "Chiffrer les connexions aux kiosques et téléphones",
+          "network": "Réseau pour les connexions des kiosques"
         }
       },
       "reconfigure": {
@@ -99,7 +134,11 @@
       "port_in_use": "Un autre téléphone utilise déjà ce port.",
       "network_unavailable": "Aucun réseau IPv4 local activé n’est disponible. Vérifiez les paramètres réseau de Home Assistant et réessayez.",
       "invalid_network": "Sélectionnez un réseau disponible.",
-      "invalid_stt": "Sélectionnez une entité de transcription vocale disponible ou laissez le champ vide."
+      "invalid_stt": "Sélectionnez une entité de transcription vocale disponible ou laissez le champ vide.",
+      "invalid_go2rtc_url": "Utilisez une URL RTSP avec une adresse IPv4 privée et un nom de flux go2rtc, sans identifiant ni mot de passe.",
+      "invalid_call_sensor": "Sélectionnez un capteur binaire pour le bouton d’appel.",
+      "invalid_door_sensor": "Sélectionnez un autre capteur binaire ou une serrure, ou laissez ce champ vide.",
+      "invalid_ring_targets": "Choisissez au moins un appareil ou saisissez son identifiant d’interphone."
     }
   },
   "common": {

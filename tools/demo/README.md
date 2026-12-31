@@ -33,6 +33,7 @@ python tools/demo/record.py --checkout ../pr-worktree --scenario announcement-co
 python tools/demo/record.py --checkout ../pr-worktree --scenario announcement-deletion
 python tools/demo/record.py --checkout ../pr-worktree --scenario phone-announcement
 python tools/demo/record.py --checkout ../pr-worktree --scenario video-calls
+python tools/demo/record.py --checkout ../pr-worktree --scenario go2rtc-doorbell
 ```
 
 - **`setup`** adds the integration in the browser, sets up a demo phone, and checks that the dashboard discovers the simulated kiosk.
@@ -41,6 +42,7 @@ python tools/demo/record.py --checkout ../pr-worktree --scenario video-calls
 - **`announcement-deletion`** also checks that cancelling keeps both recordings and confirming removes only the selected recording, including after a dashboard reload.
 - **`phone-announcement`** starts an announcement from the actual dashboard and checks that two simulated receivers get non-silent PCM from Chromium’s simulated microphone while the button is held, then disconnect when the announcement ends. It does not use a physical phone or kiosk.
 - **`video-calls`** checks the icon-only Call and Video call buttons, receives a synthetic kiosk picture after Answer, and initiates a call from the dashboard with Chromium's fake camera. It verifies that the simulated kiosk can decode the result and turns the camera off while keeping the voice call connected. Use a revision with the icon-only call controls; this scenario does not exercise a physical phone or kiosk. `python tools/demo/probe_video_codec.py` checks only H.264 encoding and decoding without launching Home Assistant or accessing a camera.
+- **`go2rtc-doorbell`** adds a standalone go2rtc device through the Home Assistant UI, chooses a phone and simulated sensors, starts ringing with a button state change, and cancels the ring when the gate contact opens. It verifies that no media session opened while ringing; it does not test camera audio or a physical doorbell.
 
 The recorder packages only the tracked integration files at the selected `HEAD`, rejects tracked integration edits, and prints the exact commit and verified MP4 path. The video and diagnostic logs go in a unique directory inside `.demo-runs/` by default; override with `--output-dir` if needed. On exit the recorder stops Home Assistant, Chromium, Xvfb, and its private audio server, and removes the temporary Home Assistant config. For failures, check the console, `xvfb.log`, `pulseaudio.log`, `ffmpeg.log`, and `screen.png` if present. If Xvfb is installed outside the normal system paths, `DEMO_XVFB_FONT_PATH` can point it at the X11 font directory.
 

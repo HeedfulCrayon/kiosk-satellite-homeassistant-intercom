@@ -90,7 +90,7 @@ async def test_unloading_one_entry_keeps_the_other(env):
     first['remove_listener'] = lambda: None
     second = {'entry': SimpleNamespace(data={'user_id': 'allowed'})}
     hass.data['kiosk_phone_intercom']['entries']['second'] = second
-    await async_unload_entry(hass, SimpleNamespace(entry_id='first'))
+    await async_unload_entry(hass, SimpleNamespace(entry_id='first', data={}))
     assert hass.data['kiosk_phone_intercom']['entries'] == {'second': second}
     first['bridge'].stop.assert_awaited_once()
 
@@ -142,7 +142,7 @@ async def test_unload_stops_everything_even_when_announcer_fails(env):
     first['bridge'] = SimpleNamespace(stop=AsyncMock())
     first['remove_listener'] = lambda: None
     with pytest.raises(RuntimeError, match='boom'):
-        await async_unload_entry(hass, SimpleNamespace(entry_id='first'))
+        await async_unload_entry(hass, SimpleNamespace(entry_id='first', data={}))
     first['discovery'].stop.assert_awaited_once()
     first['bridge'].stop.assert_awaited_once()
     assert hass.data['kiosk_phone_intercom']['entries'] == {}

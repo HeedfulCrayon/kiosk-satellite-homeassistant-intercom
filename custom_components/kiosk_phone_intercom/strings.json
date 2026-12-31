@@ -72,6 +72,13 @@
     "step": {
       "user": {
         "title": "Kiosk Satellite HomeAssistant Intercom",
+        "menu_options": {
+          "phone": "Phone intercom",
+          "go2rtc": "Go2rtc intercom (doorbell or gate)"
+        }
+      },
+      "phone": {
+        "title": "Set up a phone intercom",
         "description": "Select the Home Assistant user and enter the shared intercom key. If multiple networks are enabled, choose the one your kiosks can reach. You can also choose a speech-to-text entity later from the phone's device page.",
         "data": {
           "key": "Shared intercom key",
@@ -81,6 +88,34 @@
           "network": "Network for kiosk connections",
           "notify_entity": "Companion app notification entity",
           "stt_entity": "Speech-to-text entity (optional)"
+        }
+      },
+      "go2rtc": {
+        "title": "Set up a go2rtc intercom",
+        "description": "Pressing the call button rings the selected devices. Talkback opens only when someone answers. If set, opening the door or unlocking the lock ends the call.",
+        "data": {
+          "display_name": "Name shown to recipients",
+          "go2rtc_url": "Local go2rtc RTSP URL",
+          "call_sensor": "Call button binary sensor",
+          "door_sensor": "Door or lock sensor that ends the call (optional)",
+          "ring_targets": "Devices to ring",
+          "key": "Shared intercom key",
+          "tls": "Encrypt kiosk and phone connections",
+          "network": "Network for kiosk connections"
+        }
+      },
+      "reconfigure_go2rtc": {
+        "title": "Reconfigure the go2rtc intercom",
+        "description": "Change the stream, sensors, or recipients. Leave the shared key blank to keep the current key.",
+        "data": {
+          "display_name": "Name shown to recipients",
+          "go2rtc_url": "Local go2rtc RTSP URL",
+          "call_sensor": "Call button binary sensor",
+          "door_sensor": "Door or lock sensor that ends the call (optional)",
+          "ring_targets": "Devices to ring",
+          "key": "Shared intercom key",
+          "tls": "Encrypt kiosk and phone connections",
+          "network": "Network for kiosk connections"
         }
       },
       "reconfigure": {
@@ -99,7 +134,11 @@
       "port_in_use": "Another phone is already using this port.",
       "network_unavailable": "No enabled LAN IPv4 network is available. Check Home Assistant network settings and try again.",
       "invalid_network": "Select an available network.",
-      "invalid_stt": "Select an available speech-to-text entity or leave the field empty."
+      "invalid_stt": "Select an available speech-to-text entity or leave the field empty.",
+      "invalid_go2rtc_url": "Use a local RTSP URL with a private IPv4 address and a go2rtc stream name, without a username or password.",
+      "invalid_call_sensor": "Select a binary sensor for the call button.",
+      "invalid_door_sensor": "Select a different binary sensor or a lock entity, or leave this field empty.",
+      "invalid_ring_targets": "Choose at least one device, or enter its intercom ID."
     }
   },
   "common": {
